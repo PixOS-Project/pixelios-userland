@@ -55,9 +55,35 @@ finish() {
 	# one vCPU per stream (+1): the guest kernel's hfsplus work is the cost, and it scales with parallel tars
 	"$vm" run build -f "ops.sh=$d/ops.sh" -m "$ram" -s $((${#p[@]})) "$vol" "${p[@]}" "ro:$d/overlay.tar"
 	echo "   guest: $((SECONDS - t0)) s"; t0=$SECONDS
-	# Linux hfsplus decomposes some non-ASCII names differently from Apple's tables: let fsck_hfs rewrite them (as mkiosroot.sh)
-	fsck.hfsplus -f -y "$vol" | grep -v 'Illegal name' | tail -3 || true
-	fsck.hfsplus -f -n "$vol" >/dev/null || { echo "error: $vol is not clean after the build: do NOT flash it" >&2; return 1; }
+	# Linux hfsplus decomposes some non-ASCII names differently from Apple's tables: let fsck_hfs rewrite them (as mkiosroot.sh).
+	# One repair can make the next necessary, so repeat until a pass rewrites nothing (at most 3); the last pass's
+	# "changed nothing" is the evidence the -n check below is allowed to rely on.
+	sum_before=""
+	for _pass in 1 2 3; do
+		fsck.hfsplus -f -y "$vol" | grep -v 'Illegal name' | tail -3 || true
+		sum_after=$(sha256sum "$vol" | cut -d' ' -f1)
+		[ "$sum_after" = "$sum_before" ] && break
+		sum_before=$sum_after
+	done
+	# Ubuntu 26.04's hfsprogs build (540.1.linux3-6build1) reports "Volume header needs minor repair (1, 0)" for EVERY
+	# journaled volume it verifies read-only, including one it just created itself and one its own repair pass (-y) has
+	# just called OK (observed 2026-11-01; reproduce: mkfs.hfsplus -s -J x.img <any size>, then fsck.hfsplus -f -n x.img).
+	# Debian 13's build does not. Accept exactly that one complaint, and only when the repair pass rewrote not a single
+	# byte (i.e. fsck had nothing to fix); any other complaint still stops the build.
+	if ! fsck_out=$(fsck.hfsplus -f -n "$vol" 2>&1); then
+		benign_only=$(printf '%s\n' "$fsck_out" | grep -E 'needs repair|corrupt|Illegal|Invalid|rror' \
+			| grep -vxF -e "   Volume header needs minor repair" -e "(1, 0)" \
+				-e "** The volume iOSRoot was found corrupt and needs to be repaired." || true)
+		if [ "$sum_before" = "$sum_after" ] && [ -z "$benign_only" ] \
+		   && printf '%s\n' "$fsck_out" | grep -qxF "   Volume header needs minor repair" \
+		   && printf '%s\n' "$fsck_out" | grep -qxF "(1, 0)"; then
+			echo "   fsck: only this hfsprogs build's read-only false positive (journaled volume; the repair pass changed no byte)"
+		else
+			echo "error: $vol is not clean after the build: do NOT flash it" >&2
+			printf '%s\n' "$fsck_out" | tail -5 >&2
+			return 1
+		fi
+	fi
 	echo "   fsck: $((SECONDS - t0)) s"; t0=$SECONDS
 	python3 -I tools/check-ios-root.py "$vol" ${maxmib:+--max-mib "$maxmib"} || { echo "error: $vol failed tools/check-ios-root.py: do NOT flash it" >&2; return 1; }
 }
