@@ -349,7 +349,10 @@ def edit_plist(fs, path, fn, fmt=plistlib.FMT_BINARY):
 
 
 DROPPED_JOBS = {'com.apple.CommCenter', 'com.apple.fairplayd.H2', 'com.apple.voicemail.vmd', 'com.apple.ReportCrash',
-                'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily'}
+                'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily',
+                # cheetah 2026-11-08: bluetoothd execs and dies immediately (no Bluetooth service behind it); launchd
+                # restarts it forever and the boot never leaves that loop
+                'com.apple.bluetoothd'}
 
 
 def tweak_launchd(fs):
