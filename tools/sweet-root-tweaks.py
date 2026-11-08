@@ -395,9 +395,15 @@ def tweak_launchd(fs):
     # Jobs that are not in the monolithic plist live as individual files. datamigrator is
     # one of them: it never showed up in the 10 removed above, and it crash-loops on cheetah
     # (CRASH: com.apple.datamigrator, reason code 0x7). The glob is harmless if absent.
+    # Neither datamigrator nor driverkitd is in the monolithic plist (0 keys/jobs matched), so
+    # both live as individual files. driverkitd is additionally killed by its own jetsam limit
+    # ("limit 6 MB footprint 7 MB", reason ns 1 code 0x7); removing the job is the bring-up
+    # workaround, since nothing on this port uses DriverKit.
     fs.sh('rm -f', '"$R"/System/Library/LaunchDaemons/com.apple.datamigrator*.plist',
-          '"$R"/System/Library/LaunchDaemons/*datamigrator*.plist')
-    print('launchd.plist: individual datamigrator plists removed (rm -f, glob)')
+          '"$R"/System/Library/LaunchDaemons/*datamigrator*.plist',
+          '"$R"/System/Library/LaunchDaemons/*driverkitd*.plist',
+          '"$R"/System/Library/LaunchDaemons/com.apple.driverkit*')
+    print('launchd.plist: individual datamigrator/driverkitd plists removed (rm -f, glob)')
 
 
 def tweak_containers(fs):
