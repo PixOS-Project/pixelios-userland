@@ -366,7 +366,13 @@ def tweak_launchd(fs):
 
     def fix(pl):
         jobs = pl['LaunchDaemons']
-        for key in [k for k, j in jobs.items() if j.get('Label') in DROPPED_JOBS]:
+        # exact labels, plus a prefix list for jobs whose plist label carries a suffix
+        # (datamigrator: the crash reporter names it com.apple.datamigrator, the job is not
+        # spelled that way, so an exact match removed nothing - measured 2026-11-08)
+        DROPPED_PREFIXES = ('com.apple.datamigrator',)
+        for key in [k for k, j in jobs.items()
+                    if j.get('Label') in DROPPED_JOBS or
+                    str(j.get('Label', '')).startswith(DROPPED_PREFIXES)]:
             del jobs[key]
             counts['removed'] += 1
         for job in jobs.values():
