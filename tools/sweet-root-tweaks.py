@@ -384,6 +384,12 @@ def tweak_launchd(fs):
                 counts['backboardd'] += 1
     edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
     print('launchd.plist: %(renamed)d _PanicOnCrash renamed, %(removed)d jobs removed, %(backboardd)d backboardd patched' % counts)
+    # Jobs that are not in the monolithic plist live as individual files. datamigrator is
+    # one of them: it never showed up in the 10 removed above, and it crash-loops on cheetah
+    # (CRASH: com.apple.datamigrator, reason code 0x7). The glob is harmless if absent.
+    fs.sh('rm -f', '"$R"/System/Library/LaunchDaemons/com.apple.datamigrator*.plist',
+          '"$R"/System/Library/LaunchDaemons/*datamigrator*.plist')
+    print('launchd.plist: individual datamigrator plists removed (rm -f, glob)')
 
 
 def tweak_containers(fs):
