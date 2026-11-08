@@ -362,7 +362,7 @@ def tweak_launchd(fs):
     # Panic-on-crash would reboot the phone on the first crashing daemon; baseband-less CommCenter loops, fairplayd
     # relaunches forever (blocks locationd), vmd retries a missing service, the diagnostics daemons cost CPU;
     # backboardd needs CA_BACKDROP_SCALE or blurs break on the CPU renderer.
-    counts = {'renamed': 0, 'removed': 0, 'backboardd': 0}
+    counts = {'renamed': 0, 'removed': 0, 'backboardd': 0, 'jetsam': 0}
 
     def fix(pl):
         jobs = pl['LaunchDaemons']
@@ -379,11 +379,19 @@ def tweak_launchd(fs):
             if '_PanicOnCrash' in job:
                 job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
                 counts['renamed'] += 1
+            # cheetah 2026-11-08: driverkitd is killed by jetsam ("limit 6 MB footprint 7 MB",
+            # reason ns 1 code 0x7) and relaunches forever; the job's own Jetsam limit is too
+            # small for this port, so drop the limit keys rather than the daemon.
+            if 'driverkitd' in str(job.get('Label', '')):
+                for k in [k for k in job if 'Jetsam' in k or 'jetsam' in k]:
+                    del job[k]
+                    counts['jetsam'] = counts.get('jetsam', 0) + 1
             if job.get('Label') == 'com.apple.backboardd':
                 job.setdefault('EnvironmentVariables', {})['CA_BACKDROP_SCALE'] = '1'
                 counts['backboardd'] += 1
     edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
-    print('launchd.plist: %(renamed)d _PanicOnCrash renamed, %(removed)d jobs removed, %(backboardd)d backboardd patched' % counts)
+    print('launchd.plist: %(renamed)d _PanicOnCrash renamed, %(removed)d jobs removed, '
+          '%(backboardd)d backboardd patched, %(jetsam)d jetsam keys dropped' % counts)
     # Jobs that are not in the monolithic plist live as individual files. datamigrator is
     # one of them: it never showed up in the 10 removed above, and it crash-loops on cheetah
     # (CRASH: com.apple.datamigrator, reason code 0x7). The glob is harmless if absent.
