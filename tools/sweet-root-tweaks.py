@@ -352,7 +352,10 @@ DROPPED_JOBS = {'com.apple.CommCenter', 'com.apple.fairplayd.H2', 'com.apple.voi
                 'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily',
                 # cheetah 2026-11-08: bluetoothd execs and dies immediately (no Bluetooth service behind it); launchd
                 # restarts it forever and the boot never leaves that loop
-                'com.apple.bluetoothd'}
+                'com.apple.bluetoothd',
+                # cheetah 2026-11-08: datamigrator crash-loops (CRASH: com.apple.datamigrator, reason code 0x7) and
+                # restarts the boot progress bar each time; a fresh root has nothing to migrate
+                'com.apple.datamigrator'}
 
 
 def tweak_launchd(fs):
