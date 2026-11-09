@@ -541,9 +541,23 @@ def tweak_preferences(fs):
         print(name + ':', ', '.join(sorted(keys)))
 
 
+def tweak_probe(fs):
+    """Install sweetprobe.dylib, the renderer probe injected into backboardd by the kernel's
+    sweetenv boot arg (tools/sweetprobe/probe.c, built by tools/sweetprobe/build.sh)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, 'sweetprobe', 'sweetprobe.dylib')
+    if not os.path.exists(path):
+        raise SystemExit('sweetprobe.dylib missing: run tools/sweetprobe/build.sh')
+    with open(path, 'rb') as f:
+        data = f.read()
+    fs.write('usr/lib/sweetprobe.dylib', data, 0, 0, 0o755)
+    print('sweetprobe: /usr/lib/sweetprobe.dylib installed (%d bytes)' % len(data))
+
+
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
-                 tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_preferences):
+                 tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_probe,
+                 tweak_preferences):
         step(fs)
 
 

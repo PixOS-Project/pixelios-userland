@@ -1,0 +1,104 @@
+/*
+ * sweetprobe: a tiny injected dylib that reports what the renderer selection can see
+ * from inside a userland process (backboardd on cheetah).
+ *
+ * Injected with the kernel's sweetenv boot arg, e.g.
+ *   sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetprobe.dylib
+ * (xnu patch 0110 appends the assignments to the environment on exec).
+ *
+ * Output goes to /dev/console, which on this port is the panel console: the lines end up
+ * in the kernel log ring and are drawn by the fbcon overlay (sweetfblog=1).
+ *
+ * What it answers (docs/research/33-ca-renderer-and-gles-requirements.md):
+ *   - is there a Metal device?              MTLCreateSystemDefaultDevice()
+ *   - does an ES 3 EAGL context come up?    [EAGLContext initWithAPI:3 properties:]
+ *   - do the frameworks even load?          dlopen() handles
+ * With both negative, CoreAnimation can only be on its CPU renderer (CA::OGL::SW); if the
+ * panel still stays black, the fault is in that renderer, not in the selection.
+ */
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+static int console_fd = -2;
+
+static void
+probe_log(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if (console_fd == -2) {
+		console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	}
+	if (console_fd < 0) {
+		return;
+	}
+	if (write(console_fd, buf, (size_t)n) != n) {
+		return;
+	}
+	(void)write(console_fd, "\n", 1);
+}
+
+static void *
+probe_dlopen(const char *path)
+{
+	void *h = dlopen(path, RTLD_NOW);
+
+	probe_log("SWEETPROBE: dlopen %s -> %p", path, h);
+	return h;
+}
+
+__attribute__((constructor))
+static void
+sweetprobe(void)
+{
+	probe_log("SWEETPROBE: loaded in pid %d", (int)getpid());
+
+	/* Load the frameworks first: their ObjC classes are only registered once dyld has
+	 * run their initialisers, which dlopen() does before returning. */
+	void *metal = probe_dlopen("/System/Library/Frameworks/Metal.framework/Metal");
+	void *gles = probe_dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
+	(void)probe_dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+	(void)probe_dlopen("/System/Library/Frameworks/UIKit.framework/UIKit");
+
+	if (metal != NULL) {
+		void *(*create_device)(void) =
+		    (void *(*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice");
+
+		probe_log("SWEETPROBE: MTLCreateSystemDefaultDevice fn %p device %p",
+		    (void *)create_device, create_device != NULL ? create_device() : NULL);
+	}
+
+	Class eagl = objc_getClass("EAGLContext");
+
+	probe_log("SWEETPROBE: EAGLContext class %p (OpenGLES handle %p)", (void *)eagl, gles);
+	if (eagl != NULL) {
+		id (*send_alloc)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+		id (*send_init)(id, SEL, unsigned long, id) =
+		    (id (*)(id, SEL, unsigned long, id))objc_msgSend;
+		id obj = send_alloc((id)eagl, sel_registerName("alloc"));
+		id ctx = send_init(obj, sel_registerName("initWithAPI:properties:"), 3, (id)NULL);
+
+		probe_log("SWEETPROBE: [EAGLContext initWithAPI:3 properties:nil] -> %p", (void *)ctx);
+		if (ctx != NULL) {
+			long (*send_api)(id, SEL) = (long (*)(id, SEL))objc_msgSend;
+
+			probe_log("SWEETPROBE: EAGLContext API %ld",
+			    send_api(ctx, sel_registerName("API")));
+		}
+	}
+
+	probe_log("SWEETPROBE: done");
+}
