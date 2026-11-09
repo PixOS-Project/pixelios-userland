@@ -60,11 +60,10 @@ probe_dlopen(const char *path)
 	return h;
 }
 
-__attribute__((constructor))
 static void
-sweetprobe(void)
+probe_run(void)
 {
-	probe_log("SWEETPROBE: loaded in pid %d", (int)getpid());
+	probe_log("SWEETPROBE: start pid %d", (int)getpid());
 
 	/* Load the frameworks first: their ObjC classes are only registered once dyld has
 	 * run their initialisers, which dlopen() does before returning. */
@@ -102,3 +101,22 @@ sweetprobe(void)
 
 	probe_log("SWEETPROBE: done");
 }
+
+/* Injected as a dylib: run at load. Built as an executable (SWEETPROBE_MAIN): run from
+ * main(). The same probes answer the same question either way; the executable needs no
+ * dyld environment injection, which platform binaries ignore. */
+#ifndef SWEETPROBE_MAIN
+__attribute__((constructor))
+static void
+sweetprobe_ctor(void)
+{
+	probe_run();
+}
+#else
+int
+main(void)
+{
+	probe_run();
+	return 0;
+}
+#endif

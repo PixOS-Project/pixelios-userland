@@ -545,13 +545,34 @@ def tweak_probe(fs):
     """Install sweetprobe.dylib, the renderer probe injected into backboardd by the kernel's
     sweetenv boot arg (tools/sweetprobe/probe.c, built by tools/sweetprobe/build.sh)."""
     here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(here, 'sweetprobe', 'sweetprobe.dylib')
-    if not os.path.exists(path):
-        raise SystemExit('sweetprobe.dylib missing: run tools/sweetprobe/build.sh')
-    with open(path, 'rb') as f:
-        data = f.read()
-    fs.write('usr/lib/sweetprobe.dylib', data, 0, 0, 0o755)
-    print('sweetprobe: /usr/lib/sweetprobe.dylib installed (%d bytes)' % len(data))
+    base = os.path.join(here, 'sweetprobe')
+    for name, dest in (('sweetprobe.dylib', 'usr/lib/sweetprobe.dylib'),
+                       ('sweetprobe', 'usr/libexec/sweetprobe')):
+        path = os.path.join(base, name)
+        if not os.path.exists(path):
+            raise SystemExit('%s missing: run tools/sweetprobe/build.sh' % name)
+        with open(path, 'rb') as f:
+            data = f.read()
+        fs.write(dest, data, 0, 0, 0o755)
+        print('sweetprobe: /%s installed (%d bytes)' % (dest, len(data)))
+    # The standalone executable needs no dyld environment injection (platform binaries
+    # ignore DYLD_*), so a launchd job starts it at boot.
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetprobe.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetprobe</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetprobe</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetprobe: com.pixos.sweetprobe launchd job installed')
 
 
 def apply(fs):
