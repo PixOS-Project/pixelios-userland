@@ -101,26 +101,30 @@ probe_run(void)
 		}
 	}
 
-	/* What does Quartz itself think of the display? If CoreGraphics is told the display is
-	 * asleep or has no pixels, SpringBoard can legitimately compose nothing. */
+	/* What does Quartz / the window server think of the display? Log every dlsym result: on
+	 * 2026-11-10 all three CG pointers came back NULL and the old code printed nothing at all,
+	 * which hid the reason. SkyLight (the window server) is the fallback. */
 	void *cg = probe_dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
-	if (cg != NULL) {
-		uint32_t (*main_id)(void) = (uint32_t (*)(void))dlsym(cg, "CGMainDisplayID");
-		size_t (*px_w)(uint32_t) = (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsWide");
-		size_t (*px_h)(uint32_t) = (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsHigh");
-		int (*asleep)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsAsleep");
-		int (*active)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsActive");
-		int (*online)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsOnline");
+	void *sl = probe_dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight");
+	uint32_t (*cg_main)(void) = cg ? (uint32_t (*)(void))dlsym(cg, "CGMainDisplayID") : NULL;
+	size_t (*cg_w)(uint32_t) = cg ? (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsWide") : NULL;
+	size_t (*cg_h)(uint32_t) = cg ? (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsHigh") : NULL;
+	uint32_t (*sl_main)(void) = sl ? (uint32_t (*)(void))dlsym(sl, "CGSMainDisplayID") : NULL;
+	int (*cg_asleep)(uint32_t) = cg ? (int (*)(uint32_t))dlsym(cg, "CGDisplayIsAsleep") : NULL;
+	int (*cg_online)(uint32_t) = cg ? (int (*)(uint32_t))dlsym(cg, "CGDisplayIsOnline") : NULL;
 
-		if (main_id != NULL && px_w != NULL && px_h != NULL) {
-			uint32_t did = main_id();
+	probe_log("SWEETPROBE: dlsym CG %p/%p/%p SL %p", (void *)cg_main, (void *)cg_w,
+	    (void *)cg_h, (void *)sl_main);
+	if (cg_main != NULL && cg_w != NULL && cg_h != NULL) {
+		uint32_t did = cg_main();
 
-			probe_log("SWEETPROBE: CG display %u %zux%zu asleep %d active %d online %d",
-			    did, px_w(did), px_h(did),
-			    asleep != NULL ? asleep(did) : -1,
-			    active != NULL ? active(did) : -1,
-			    online != NULL ? online(did) : -1);
-		}
+		probe_log("SWEETPROBE: CG display %u %zux%zu asleep %d online %d", did, cg_w(did),
+		    cg_h(did), cg_asleep != NULL ? cg_asleep(did) : -1,
+		    cg_online != NULL ? cg_online(did) : -1);
+	} else if (sl_main != NULL) {
+		uint32_t did = sl_main();
+
+		probe_log("SWEETPROBE: CGS display %u", did);
 	}
 
 	probe_log("SWEETPROBE: done");
