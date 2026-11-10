@@ -21,6 +21,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <stddef.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -96,6 +98,28 @@ probe_run(void)
 
 			probe_log("SWEETPROBE: EAGLContext API %ld",
 			    send_api(ctx, sel_registerName("API")));
+		}
+	}
+
+	/* What does Quartz itself think of the display? If CoreGraphics is told the display is
+	 * asleep or has no pixels, SpringBoard can legitimately compose nothing. */
+	void *cg = probe_dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+	if (cg != NULL) {
+		uint32_t (*main_id)(void) = (uint32_t (*)(void))dlsym(cg, "CGMainDisplayID");
+		size_t (*px_w)(uint32_t) = (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsWide");
+		size_t (*px_h)(uint32_t) = (size_t (*)(uint32_t))dlsym(cg, "CGDisplayPixelsHigh");
+		int (*asleep)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsAsleep");
+		int (*active)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsActive");
+		int (*online)(uint32_t) = (int (*)(uint32_t))dlsym(cg, "CGDisplayIsOnline");
+
+		if (main_id != NULL && px_w != NULL && px_h != NULL) {
+			uint32_t did = main_id();
+
+			probe_log("SWEETPROBE: CG display %u %zux%zu asleep %d active %d online %d",
+			    did, px_w(did), px_h(did),
+			    asleep != NULL ? asleep(did) : -1,
+			    active != NULL ? active(did) : -1,
+			    online != NULL ? online(did) : -1);
 		}
 	}
 
