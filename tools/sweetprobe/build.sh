@@ -11,7 +11,7 @@ A=${PIXELIOS_ARTIFACTS:-$HOME/pixelios-artifacts}
 CCT=${CCT:-$A/localbuild/theos/toolchain/linux/iphone/bin}
 SDK=${SDK:-$A/localbuild/sdk/MacOSX14.0.sdk}
 "$CCT/clang" -target arm64-apple-ios16.0 -isysroot "$SDK" -dynamiclib \
-	-undefined dynamic_lookup -O2 -o sweetprobe.dylib probe.c
-"$CCT/clang" -target arm64-apple-ios16.0 -isysroot "$SDK" -undefined dynamic_lookup -O2 -DSWEETPROBE_MAIN \
+	-undefined dynamic_lookup -fblocks -O2 -o sweetprobe.dylib probe.c
+"$CCT/clang" -target arm64-apple-ios16.0 -isysroot "$SDK" -undefined dynamic_lookup -fblocks -O2 -DSWEETPROBE_MAIN \
 	-o sweetprobe probe.c
 echo "built $(pwd)/sweetprobe.dylib ($(stat -c%s sweetprobe.dylib) bytes) and sweetprobe ($(stat -c%s sweetprobe) bytes)"
