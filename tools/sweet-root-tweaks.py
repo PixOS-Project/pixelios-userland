@@ -541,6 +541,50 @@ def tweak_preferences(fs):
         print(name + ':', ', '.join(sorted(keys)))
 
 
+
+# ---- Bluejay parity (ios-bluejay, branch bluejay-port, 2026-11-11) ----
+# Bluejay reaches the real lock screen with the same IPSW (20H392) and *software* rendering.
+# Its bring-up notes say these preferences are what turned a plain root into an image that
+# reaches the home screen: without them DataMigration runs for an hour on every boot and the
+# Setup/purplebuddy UI keeps the system out of the lock screen.
+BUILD_VERSION = '20H392'
+
+
+def merge_pref(fs, name, values):
+    """Merge keys into /private/var/mobile/Library/Preferences/<name>.plist (mobile, 0600)."""
+    path = 'private/var/mobile/Library/Preferences/%s.plist' % name
+    try:
+        data = plistlib.loads(fs.read(path))
+        uid, gid, mode = fs.stat(path)
+    except FileNotFoundError:
+        data, uid, gid, mode = {}, 501, 501, 0o600
+    data.update(values)
+    fs.write(path, plistlib.dumps(data, fmt=plistlib.FMT_BINARY), uid, gid, mode)
+    print('pref %s: %s' % (name, ', '.join(sorted(values))))
+
+
+def tweak_bluejay_parity(fs):
+    merge_pref(fs, 'com.apple.migration', {
+        'LastSystemVersion': BUILD_VERSION,
+        'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD_VERSION},
+    })
+    merge_pref(fs, 'com.apple.springboard', {
+        'BKNoWatchdogs': True,
+        'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
+        'MCForceShowCloudConfigurationUI': False,
+    })
+    merge_pref(fs, 'com.apple.purplebuddy', {
+        'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 11,
+        'daemonizeNeedsToRun': False,
+    })
+    merge_pref(fs, 'com.apple.purplebuddy.notbackedup', {
+        k: False for k in ('ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy',
+                           'ShouldRunKeychainSyncMiniBuddy', 'ShouldRunMesaMiniBuddy',
+                           'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
+                           'SilentICDPUpgrade')})
+    merge_pref(fs, 'com.apple.managedconfiguration.notbackedup', {
+        'LockdownActivationIndicatesCloudConfigurationAvailable': False})
+
 def tweak_probe(fs):
     """Install sweetprobe.dylib, the renderer probe injected into backboardd by the kernel's
     sweetenv boot arg (tools/sweetprobe/probe.c, built by tools/sweetprobe/build.sh)."""
@@ -602,8 +646,8 @@ def tweak_probe(fs):
 
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
-                 tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_probe,
-                 tweak_preferences):
+                 tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration,
+                 tweak_bluejay_parity, tweak_probe, tweak_preferences):
         step(fs)
 
 
