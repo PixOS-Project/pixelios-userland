@@ -563,6 +563,37 @@ def merge_pref(fs, name, values):
     print('pref %s: %s' % (name, ', '.join(sorted(values))))
 
 
+
+def tweak_activation_ark(fs):
+    """Seed mobileactivationd's data ark, the way ios-bluejay does: without it the device
+    waits for an activation state that never arrives (no network/baseband here) and the
+    boot progress UI can sit at one step forever."""
+    meta_glob = 'private/var/containers/Data/System'
+    found = None
+    try:
+        names = os.listdir(os.path.join(fs.src, meta_glob))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        meta = '%s/%s/.com.apple.mobile_container_manager.metadata.plist' % (meta_glob, name)
+        try:
+            data = plistlib.loads(fs.read(meta))
+        except (FileNotFoundError, plistlib.InvalidFileException):
+            continue
+        if data.get('MCMMetadataIdentifier') == 'com.apple.mobileactivationd':
+            found = 'private/var/containers/Data/System/%s' % name
+            break
+    if found is None:
+        print('activation: no mobileactivationd container, ark skipped')
+        return
+    ark = found + '/Library/internal/data_ark.plist'
+    fs.write(ark, plistlib.dumps({
+        '-ActivationState': 'Activated', '-BrickState': False,
+        '-BuildVersion': BUILD_VERSION, '-ProductVersion': '16.7.16',
+        '-DataMigrationCompleted': True, '-PreSydroDataMigrationCompleted': True,
+    }, fmt=plistlib.FMT_BINARY), 501, 501, 0o600)
+    print('activation: data ark seeded in %s' % found)
+
 def tweak_bluejay_parity(fs):
     merge_pref(fs, 'com.apple.migration', {
         'LastSystemVersion': BUILD_VERSION,
@@ -647,7 +678,7 @@ def tweak_probe(fs):
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
                  tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration,
-                 tweak_bluejay_parity, tweak_probe, tweak_preferences):
+                 tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_preferences):
         step(fs)
 
 
