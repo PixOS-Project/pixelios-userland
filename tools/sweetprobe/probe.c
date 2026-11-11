@@ -133,18 +133,10 @@ probe_run(void)
 /* Injected as a dylib: run at load. Built as an executable (SWEETPROBE_MAIN): run from
  * main(). The same probes answer the same question either way; the executable needs no
  * dyld environment injection, which platform binaries ignore. */
-#ifndef SWEETPROBE_MAIN
-__attribute__((constructor))
-static void
-sweetprobe_ctor(void)
-{
-	probe_run();
-}
-#else
 /*
- * The probe is the one artefact that reliably reaches the panel, so it also starts the
- * SpringBoard log mirror itself: a second launchd job (com.pixos.sweetlog) was installed but
- * never produced a line. The child keeps stdout/stderr on the console the probe already uses.
+ * The probe reaches the panel through the kernel's sweetenv injection (backboardd, pid 57) -
+ * our own launchd plists are inert on this userland, so the executable's main() never runs.
+ * The log mirror therefore hangs off the *dylib* constructor as well.
  */
 #include <sys/wait.h>
 
@@ -168,6 +160,20 @@ spawn_log_stream(void)
 	probe_log("SWEETPROBE: log stream child %d", (int)pid);
 }
 
+#ifndef SWEETPROBE_MAIN
+__attribute__((constructor))
+static void
+sweetprobe_ctor(void)
+{
+	probe_run();
+	spawn_log_stream();
+}
+#else
+/*
+ * The probe is the one artefact that reliably reaches the panel, so it also starts the
+ * SpringBoard log mirror itself: a second launchd job (com.pixos.sweetlog) was installed but
+ * never produced a line. The child keeps stdout/stderr on the console the probe already uses.
+ */
 int
 main(void)
 {
