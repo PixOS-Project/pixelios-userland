@@ -574,6 +574,31 @@ def tweak_probe(fs):
 ''', 0, 0, 0o644)
     print('sweetprobe: com.pixos.sweetprobe launchd job installed')
 
+    # sweetlog: mirrors SpringBoard's unified-log output to /dev/console. SpringBoard and the
+    # window server are platform binaries, so there is no injection - a launchd job it is.
+    logtool = os.path.join(here, 'sweetlog', 'sweetlog')
+    if not os.path.exists(logtool):
+        raise SystemExit('sweetlog missing: build tools/sweetlog/sweetlog.c')
+    with open(logtool, 'rb') as f:
+        data = f.read()
+    fs.write('usr/libexec/sweetlog', data, 0, 0, 0o755)
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetlog.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetlog</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetlog</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetlog: /usr/libexec/sweetlog + com.pixos.sweetlog installed')
+
 
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
