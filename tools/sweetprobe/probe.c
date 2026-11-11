@@ -141,10 +141,38 @@ sweetprobe_ctor(void)
 	probe_run();
 }
 #else
+/*
+ * The probe is the one artefact that reliably reaches the panel, so it also starts the
+ * SpringBoard log mirror itself: a second launchd job (com.pixos.sweetlog) was installed but
+ * never produced a line. The child keeps stdout/stderr on the console the probe already uses.
+ */
+#include <sys/wait.h>
+
+static void
+spawn_log_stream(void)
+{
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		int con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+
+		if (con >= 0) {
+			(void)dup2(con, 1);
+			(void)dup2(con, 2);
+		}
+		execl("/usr/bin/log", "log", "stream", "--style", "compact",
+		    "--predicate", "process == \"SpringBoard\"", (char *)NULL);
+		(void)write(2, "SWEETPROBE: exec /usr/bin/log failed\n", 37);
+		_exit(1);
+	}
+	probe_log("SWEETPROBE: log stream child %d", (int)pid);
+}
+
 int
 main(void)
 {
 	probe_run();
+	spawn_log_stream();
 	return 0;
 }
 #endif
