@@ -127,6 +127,21 @@ probe_run(void)
 		probe_log("SWEETPROBE: CGS display %u", did);
 	}
 
+	/* Inside backboardd the window server (SkyLight) is linked statically, so its CGS entry
+	 * points may be visible in this process even though no dylib exports them. */
+	{
+		const char *names[] = { "CGSMainDisplayID", "CGSGetDisplayBounds", "CGSDisplayIsAsleep",
+		    "CGSSetDisplayBrightness", "CGSGetCurrentDisplayMode", NULL };
+		int found = 0;
+
+		for (int i = 0; names[i] != NULL; i++) {
+			if (dlsym(RTLD_DEFAULT, names[i]) != NULL) {
+				found++;
+			}
+		}
+		probe_log("SWEETPROBE: RTLD_DEFAULT CGS symbols %d of 5", found);
+	}
+
 	probe_log("SWEETPROBE: done");
 }
 
