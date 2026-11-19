@@ -504,7 +504,8 @@ def tweak_device_name(fs):
     fs.makedirs(d)
     path = d + '/preferences.plist'
     pl = plistlib.loads(fs.read(path)) if fs.exists(path) else {}
-    name = 'Pixel 6a'
+    # PIXOS_DEVICE_NAME: the target phone's name (e.g. "Pixel 7 Pro" for cheetah); default keeps the bluejay builds unchanged
+    name = os.environ.get('PIXOS_DEVICE_NAME') or 'Pixel 6a'
     sysd = pl.setdefault('System', {}).setdefault('System', {})
     sysd['ComputerName'] = name
     sysd['ComputerNameEncoding'] = 0x8000000

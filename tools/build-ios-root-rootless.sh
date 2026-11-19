@@ -3,6 +3,7 @@
 #
 #   tools/build-ios-root-rootless.sh IPSW_DIR OUT.img        full build (IOS_ROOT_SIZE, default 16G, sets the volume size)
 #   tools/build-ios-root-rootless.sh --selftest              the whole pipeline on a tiny synthetic tree (~2 min, no IPSW)
+#   PIXOS_DEVICE_NAME="Pixel 7 Pro"                          Settings > About > Name of the image (default "Pixel 6a")
 #
 # Same input and result as tools/build-ios-root.sh (which needs sudo). The root-only parts run in a tiny aarch64
 # Linux guest under qemu-system-aarch64 (TCG, no KVM; tools/rootless/vm.sh, Debian arm64 kernel + busybox downloaded
