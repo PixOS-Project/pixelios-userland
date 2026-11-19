@@ -91,6 +91,7 @@ class Volume:
         self.attr, self.last_mounted = struct.unpack_from('>I4s', vh, 4)
         self.bs, self.total = struct.unpack_from('>II', vh, 40)
         self.catalog_fork = vh[272:352]
+        self.vh = vh
         self.overflow = Fork(f, self.bs, extents_at(vh, 192 + 16))     # extents overflow file
 
     def full_fork(self, fileid, forkdata):
@@ -157,6 +158,29 @@ class Volume:
         return size, fork
 
 
+def btree_nodes_contiguous(v, name, fid, forkdata):
+    """XNU's BTOpenPath refuses a B-tree on a JOURNALED mount when a node can straddle two extents
+    (bsd/hfs core/BTree.c: `if (hfsmp->jnl && !NodesAreContiguous(...)) return fsBTInvalidNodeErr`, mapped to EIO;
+    core/FileExtentMapping.c NodesAreContiguous/ExtentsAreIntegral: node size <= block size, or every extent's block count
+    a multiple of node size / block size). The first boot after mkfs/fsck opens the journal only after the catalog
+    (lastMountedVersion != 'HFSJ'), so such an image mounts ONCE and then fails every later mount with
+    "BTOpenPath returned (5) getting catalog BT" (observed on cheetah 2026-11-19: catalog extent of 9 blocks, 8 KiB nodes)."""
+    size, _, blocks = struct.unpack_from('>QII', forkdata, 0)
+    if not blocks:
+        return True, f'{name} B-tree: empty'
+    fork, _ = (Fork(v.f, v.bs, extents_at(forkdata, 16)), size) if fid == 3 else v.full_fork(fid, forkdata)
+    nsz = struct.unpack_from('>H', fork.read(0, 64), 32)[0]
+    if nsz <= v.bs:
+        return True, f'{name} B-tree: node size {nsz} <= block size {v.bs} (nodes always contiguous)'
+    per = nsz // v.bs
+    odd = [(s, c) for s, c in fork.ext if c % per]
+    if odd:
+        return False, (f'{name} B-tree: node size {nsz} > block size {v.bs} and extent(s) {odd[:3]} are not a multiple of '
+                       f'{per} blocks: XNU mounts this only once, then every journaled mount fails with EIO '
+                       f'(mkfs.hfsplus -n c=4096,a=4096 avoids it)')
+    return True, f'{name} B-tree: node size {nsz}, all {len(fork.ext)} extents are whole nodes'
+
+
 def check(path, max_bytes):
     """Return a list of (ok, message)."""
     out = []
@@ -181,6 +205,12 @@ def check(path, max_bytes):
         rec(v.size % DEV_BLOCK == 0, f'image size is a multiple of {DEV_BLOCK}')
         rec(v.size <= max_bytes, f'image {v.size / MIB:.0f} MiB '
             + (f'fits the {max_bytes // MIB} MiB userdata partition' if v.size <= max_bytes else f'is bigger than the {max_bytes // MIB} MiB userdata partition'))
+        for name, fid, off in (('extents', 3, 192), ('catalog', 4, 272), ('attributes', 8, 352)):
+            try:
+                ok, msg = btree_nodes_contiguous(v, name, fid, v.vh[off:off + 80])
+                rec(ok, msg)
+            except (Bad, struct.error) as e:
+                rec(False, f'{name} B-tree: {e}')
         try:
             v.index({os.path.basename(p) for p, _ in FILES} | {c for p, _ in FILES for c in p.split('/')})
         except (Bad, struct.error) as e:
