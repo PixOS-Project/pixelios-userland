@@ -9,7 +9,7 @@
 Both modes run the same tweaks (apply) over a small file-system object: Live edits a directory, Plan records
 what Live would do. Paths given to the object are relative to the root.
 """
-import fnmatch, io, os, plistlib, shutil, subprocess, sys, tarfile, tempfile
+import fnmatch, io, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
 
 BUILD = '20H392'
 VERSION = '16.7.16'
@@ -705,11 +705,28 @@ PIXOS_JOBS = (('com.pixos.sweetprobe', '/usr/libexec/sweetprobe'), ('com.pixos.s
               ('com.pixos.sweetcsftest', '/usr/libexec/sweetcsftest'))
 
 
+def macho_signed(data):
+    """True if a thin little-endian 64-bit Mach-O has an LC_CODE_SIGNATURE (0x1d) load command."""
+    if len(data) < 32 or struct.unpack_from('<I', data, 0)[0] != 0xFEEDFACF:
+        return False
+    ncmds, off = struct.unpack_from('<I', data, 16)[0], 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<2I', data, off)
+        if cmd == 0x1D:
+            return True
+        off += size
+    return False
+
+
 def tweak_pixos_jobs(fs):
     """Register the PixOS jobs in the monolithic launchd.plist as well. With launchd_unsecure_cache=1 launchd starts what that
     cache lists; the individual files tweak_probe writes to System/Library/LaunchDaemons were never started on cheetah (no
     `exec sweetprobe` / `exec sweetlog` in any USB log up to 2026-11-21, kernel repo device/google/cheetah/docs/GPU-G710-2026-11-21.md).
     The key is the job file's path, as for Apple's entries."""
+    for label, prog in PIXOS_JOBS:	# refuse an unsigned binary: launchd panics on a non-platform job (only SIGNED root-fs binaries are platform, xnu 0035)
+        if not macho_signed(fs.read(prog.lstrip('/'))):
+            raise SystemExit('%s: %s has no LC_CODE_SIGNATURE; launchd would panic on it (sign it with ldid -S)' % (label, prog))
+
     def fix(pl):
         for label, prog in PIXOS_JOBS:
             pl['LaunchDaemons']['/System/Library/LaunchDaemons/%s.plist' % label] = {
