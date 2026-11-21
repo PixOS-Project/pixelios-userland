@@ -675,6 +675,31 @@ def tweak_probe(fs):
 ''', 0, 0, 0o644)
     print('sweetlog: /usr/libexec/sweetlog + com.pixos.sweetlog installed')
 
+    # sweetcsftest: one-shot userland test of the gs201 Mali-G710 CSF user client (kernel patches 0425 + 0426); it exits with SKIP
+    # unless the kernel was booted with sweetcsf=3 or 4, so it is harmless on every other boot.
+    csftool = os.path.join(here, 'sweetcsftest', 'sweetcsftest')
+    if not os.path.exists(csftool):
+        raise SystemExit('sweetcsftest missing: run tools/sweetcsftest/build.sh')
+    with open(csftool, 'rb') as f:
+        data = f.read()
+    fs.write('usr/libexec/sweetcsftest', data, 0, 0, 0o755)
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetcsftest.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetcsftest</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetcsftest</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetcsftest: /usr/libexec/sweetcsftest + com.pixos.sweetcsftest installed')
+
 
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
