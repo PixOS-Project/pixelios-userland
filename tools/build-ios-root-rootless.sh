@@ -143,8 +143,11 @@ trap 'exit 130' INT TERM
 # apfs-fuse splits its options on ',' (iPhone10,3 paths): use links; it only parses UDIF when the name ends in .dmg.
 for n in os:087-86698-044 sysos:087-86593-047 appos:087-86715-047; do
 	ln -s "$dir/${n#*:}.dmg" "$work/${n%%:*}.dmg"
-	mkdir "$work/${n%%:*}"
-	"$apfs" "$work/${n%%:*}.dmg" "$work/${n%%:*}"
+	mkdir -p "$work/${n%%:*}"
+	if ! "$apfs" "$work/${n%%:*}.dmg" "$work/${n%%:*}"; then
+		echo "error: apfs-fuse did not mount ${n#*:} (→ $work/${n%%:*}); nothing staged" >&2
+		if ! mountpoint -q "$work/${n%%:*}"; then exit 1; fi
+	fi
 	mounts+=("$work/${n%%:*}")
 done
 echo "== staging (tar of the three trees + plan), $SECONDS s"
