@@ -701,10 +701,28 @@ def tweak_probe(fs):
     print('sweetcsftest: /usr/libexec/sweetcsftest + com.pixos.sweetcsftest installed')
 
 
+PIXOS_JOBS = (('com.pixos.sweetprobe', '/usr/libexec/sweetprobe'), ('com.pixos.sweetlog', '/usr/libexec/sweetlog'),
+              ('com.pixos.sweetcsftest', '/usr/libexec/sweetcsftest'))
+
+
+def tweak_pixos_jobs(fs):
+    """Register the PixOS jobs in the monolithic launchd.plist as well. With launchd_unsecure_cache=1 launchd starts what that
+    cache lists; the individual files tweak_probe writes to System/Library/LaunchDaemons were never started on cheetah (no
+    `exec sweetprobe` / `exec sweetlog` in any USB log up to 2026-11-21, kernel repo device/google/cheetah/docs/GPU-G710-2026-11-21.md).
+    The key is the job file's path, as for Apple's entries."""
+    def fix(pl):
+        for label, prog in PIXOS_JOBS:
+            pl['LaunchDaemons']['/System/Library/LaunchDaemons/%s.plist' % label] = {
+                'Label': label, 'ProgramArguments': [prog], 'RunAtLoad': True,
+                'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console'}
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    print('launchd.plist: %d PixOS jobs registered (%s)' % (len(PIXOS_JOBS), ', '.join(l for l, _ in PIXOS_JOBS)))
+
+
 def apply(fs):
     for step in (tweak_launchd, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
                  tweak_stock_apps, tweak_wallpapers, tweak_device_name, tweak_migration,
-                 tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_preferences):
+                 tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_pixos_jobs, tweak_preferences):
         step(fs)
 
 
