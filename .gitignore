@@ -16,3 +16,6 @@ recovery/
 *.im4p
 .site/
 site/
+
+# build output of tools/mesa-csf/build-test.sh (signed iOS binary, regenerated)
+tools/mesa-csf/sweetcomputetest

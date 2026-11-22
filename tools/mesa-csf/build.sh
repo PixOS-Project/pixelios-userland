@@ -32,7 +32,9 @@ mkdir -p cross && sed "s#@ARTIFACTS@#$A#g" "$here"/ios-arm64.ini.in > cross/ios-
 [ -f build-ios/build.ninja ] || (cd src-ios && PATH="$M/host-bin:$PATH" meson setup ../build-ios --cross-file ../cross/ios-arm64.ini -Ddarwin-drm=true \
 	-Dbuildtype=debugoptimized -Ddefault_library=static -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled \
 	-Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dgbm=disabled -Dllvm=disabled -Dshared-glapi=disabled -Dmesa-clc=system -Dprecomp-compiler=system \
-	-Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dexpat=disabled)
+	-Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dexpat=disabled -Dshader-cache=disabled)
+# shader-cache disabled: pan_disk_cache.c asserts on an ELF build-id note, which a Mach-O has none of (observed: SIGABRT in panfrost_disk_cache_init, run csf9)
+(cd build-ios && meson configure -Dshader-cache=disabled >/dev/null)
 T=$(ninja -C build-ios -t targets all | grep -E '\.a: ' | sed 's/: .*//' | grep -v 'gtest\|standalone\|galliumvl\|isaspec\|libloader\|pipe_loader')
 PATH="$M/host-bin:$PATH" ninja -C build-ios $T
 echo "RESULT: PASS mesa $V iOS static libraries in $M/build-ios"
