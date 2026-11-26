@@ -216,6 +216,21 @@ static void so_poll(uint32_t h, uint64_t timeout_us)
 	}
 }
 
+/*
+ * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE: the point only has to have a fence attached (submitted), not be signaled (drm.h:926).
+ * Mesa's panthor_kmod_vm_sync_unlock asserts exactly that with a zero timeout right after GROUP_SUBMIT; treating it as a real
+ * wait failed whenever the job had not finished within the call, and the test aborted (runs 2026-11-26 195929Z, 201750Z,
+ * 202721Z, each time right at a stalled job). Caller holds lk.
+ */
+static int so_available(uint32_t h, uint64_t point)
+{
+	if (h == 0 || h > MAX_SYNC || !so[h].used)
+		return fail(EINVAL);
+	if (so[h].val >= point || (so[h].grp && so[h].pend_val >= point))
+		return 0;
+	return fail(ETIME);
+}
+
 static int so_wait_point(uint32_t h, uint64_t point, uint64_t abs_ns)
 {
 	for (;;) {
@@ -272,7 +287,8 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t timeout_nsec, 
 	    (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
-		int r = so_wait_point(handles[i], 1, (uint64_t)timeout_nsec);
+		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], 1) :
+		    so_wait_point(handles[i], 1, (uint64_t)timeout_nsec);
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
@@ -294,7 +310,8 @@ int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned
 	    (unsigned long long)(n && points ? points[0] : 0), (long long)timeout_nsec, (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
-		int r = so_wait_point(handles[i], points ? points[i] : 1, (uint64_t)timeout_nsec);
+		int r = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) ? so_available(handles[i], points ? points[i] : 1) :
+		    so_wait_point(handles[i], points ? points[i] : 1, (uint64_t)timeout_nsec);
 		pthread_mutex_unlock(&lk);
 		if (r == 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)) {
 			if (first)
@@ -372,6 +389,9 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 	if (!dst || dst > MAX_SYNC || !src || src > MAX_SYNC)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
+	dbg("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
+	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, (unsigned long long)so[src].seq,
+	    (unsigned long long)so[src].pend_val);
 	if (so[src].grp) {
 		so[dst].grp = so[src].grp;
 		so[dst].seq = so[src].seq;
@@ -379,8 +399,11 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 	} else {
 		uint64_t v = dst_point ? dst_point : 1;
 
+		/* the source point is already signaled: so is dst. Clear an older pending job too, or a later export/wait still sees
+		 * that one (run 202721Z: ctx->syncobj kept seq 2 after the transfer of a finished seq 3, the fence waited on seq 2) */
 		if (v > so[dst].val)
 			so[dst].val = v;
+		so[dst].grp = 0;
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
@@ -634,6 +657,9 @@ static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g
 			if (so_wait_point(op->handle, point, now_ns() + 10000000000ull) != 0)
 				return -1;
 		} else if (!wait && is_signal) {
+			dbg("sweet_drm_csf: signal so %u point %llu (grp %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
+			    (unsigned long long)point, g, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
+			    (unsigned long long)so[op->handle].seq, (unsigned long long)so[op->handle].pend_val);
 			if (g && seq) {
 				so[op->handle].grp = g;
 				so[op->handle].seq = seq;

@@ -31,6 +31,34 @@ struct pipe_screen *panfrost_drm_screen_create(int fd, const struct pipe_screen_
 int sweet_drm_csf_open(void);
 
 static int con = -1;
+/* stderr (Mesa's assert / mesa_loge text) through the kernel log: a launchd job's stderr reaches nothing (run csf14), and the
+ * loop run 2026-11-26 aborted with SIGABRT without a message */
+#include <pthread.h>
+int sweet_drm_csf_log(const char *line, size_t n);
+static int err_pipe[2] = { -1, -1 };
+static void *err_pump(void *arg)
+{
+	char b[256];
+	ssize_t n;
+
+	(void)arg;
+	while ((n = read(err_pipe[0], b, sizeof(b) - 1)) > 0) {
+		char line[255];
+		int m = snprintf(line, sizeof(line), "STDERR %.*s", (int)n, b);
+
+		if (m > 0)
+			(void)sweet_drm_csf_log(line, (size_t)(m < (int)sizeof(line) ? m : (int)sizeof(line) - 1));
+	}
+	return NULL;
+}
+static void err_capture(void)
+{
+	pthread_t th;
+
+	if (pipe(err_pipe) == 0 && dup2(err_pipe[1], 2) == 2)
+		(void)pthread_create(&th, NULL, err_pump, NULL);
+}
+
 static uint64_t now_us(void)
 {
 	struct timespec t;
@@ -103,6 +131,7 @@ int main(void)
 		cfg.options = &cache;
 		cfg.options_info = &info;
 		say("start: fd %d, %u driconf options", fd, (unsigned)(sizeof(sweet_driconf) / sizeof(sweet_driconf[0])));
+		err_capture();
 		screen = panfrost_drm_screen_create(fd, &cfg);
 	}
 	if (!screen) {
