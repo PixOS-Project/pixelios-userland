@@ -23,8 +23,15 @@ for c in json.load(open(sys.argv[1])):
 eval "MF=($MESAFLAGS)"
 "${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" -o "$O/sweet_drm_csf.o" "$here/sweet_drm_csf.c"
 "${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" -o "$O/sweetcomputetest.o" "$here/sweetcomputetest.c"
+# stage d5: GLES through sweetgl-eagl's Mesa backend (eagl_core + eagl_mesa), screen from the CSF emulation (eagl_csf_compat.c)
+EAGL=$here/../sweetgl-eagl
+GINC=(-DSWEETGL_NO_GET_PARAM -I"$EAGL" -I"$here/../sweetgl-mali" -I"$S/src/gallium/drivers" -I"$S/src/gallium/frontends")
+"${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" "${GINC[@]}" -o "$O/sweetgltest.o" "$here/sweetgltest.c"
+"${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" "${GINC[@]}" -o "$O/eagl_core.o" "$EAGL/eagl_core.c"
+"${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" "${GINC[@]}" -o "$O/eagl_mesa.o" "$EAGL/eagl_mesa.c"
+"${CC[@]}" -O2 -Wall -c -o "$O/eagl_csf_compat.o" "$here/eagl_csf_compat.c"
 LIBS=$(find "$B/src" -name '*.a' | grep -v 'gtest\|standalone\|galliumvl\|isaspec\|libloader\|pipe_loader\|libws_null\|libwsw' | sort)
-"${CC[@]}" -fuse-ld="$A/localbuild/theos/toolchain/linux/iphone/bin/ld" -o "$O/sweetcomputetest" "$O/sweetcomputetest.o" "$O/sweet_drm_csf.o" $LIBS -lc++ -lz -Wl,-dead_strip
+"${CC[@]}" -fuse-ld="$A/localbuild/theos/toolchain/linux/iphone/bin/ld" -o "$O/sweetcomputetest" "$O/sweetcomputetest.o" "$O/sweet_drm_csf.o" "$O/sweetgltest.o" "$O/eagl_core.o" "$O/eagl_mesa.o" "$O/eagl_csf_compat.o" $LIBS -lc++ -lz -Wl,-dead_strip
 "$A/localbuild/theos/toolchain/linux/iphone/bin/ldid" -S "$O/sweetcomputetest"
 cp "$O/sweetcomputetest" "$here/sweetcomputetest"
 echo "RESULT: PASS built $here/sweetcomputetest ($(stat -c%s "$here/sweetcomputetest") bytes)"

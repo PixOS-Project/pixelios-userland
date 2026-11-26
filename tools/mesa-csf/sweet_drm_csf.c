@@ -44,6 +44,14 @@
  */
 static int dbg_klog(const char *b, size_t n);
 static void dbg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/*
+ * trc(): the per-call trace (user-client calls, waits, syncobj ops, maps, submits). Off unless SWEET_DRM_TRACE=1 is in the
+ * environment: every line is one IOLog over the USB console, and with ~9000 lines the 50-dispatch loop took 37.8 s instead of
+ * 1.9 s (run 2026-11-26 214952Z, log back-pressure). dbg() stays for failures.
+ */
+static int trc_on = -1;
+#define trc(...) do { if (trc_on < 0) { const char *e_ = getenv("SWEET_DRM_TRACE"); trc_on = e_ && e_[0] == '1'; } \
+	if (trc_on) dbg(__VA_ARGS__); } while (0)
 static void dbg(const char *fmt, ...)
 {
 	static int con = -1;
@@ -127,11 +135,11 @@ static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64
 
 	if (tr) {
 		traced++;
-		dbg("sweet_drm_csf: call %u sel %u in0 %#llx enter\n", traced, sel, nin ? (unsigned long long)in[0] : 0ull);
+		trc("sweet_drm_csf: call %u sel %u in0 %#llx enter\n", traced, sel, nin ? (unsigned long long)in[0] : 0ull);
 	}
 	kr = pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
 	if (tr)
-		dbg("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
+		trc("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
 	return kr;
 }
 
@@ -243,7 +251,7 @@ static int so_wait_point(uint32_t h, uint64_t point, uint64_t abs_ns)
 		if (!so[h].grp)
 			return fail(ETIME);	/* nothing pending that could reach the point */
 		us = abs_ns > t ? (abs_ns - t) / 1000 : 0;
-		dbg("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
+		trc("sweet_drm_csf: wait so %u point %llu val %llu pending grp %u seq %llu -> %llu, poll %llu us\n", h, (unsigned long long)point,
 		    (unsigned long long)so[h].val, so[h].grp, (unsigned long long)so[h].seq, (unsigned long long)so[h].pend_val,
 		    (unsigned long long)(us > 1000000 ? 1000000 : us));
 		so_poll(h, us > 1000000 ? 1000000 : us);
@@ -283,7 +291,7 @@ int drmSyncobjDestroy(int fd, uint32_t h)
 int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned flags, uint32_t *first)
 {
 	(void)fd;
-	dbg("sweet_drm_csf: SyncobjWait n %u h0 %u abs %lld now %llu flags %#x\n", n, n ? handles[0] : 0, (long long)timeout_nsec,
+	trc("sweet_drm_csf: SyncobjWait n %u h0 %u abs %lld now %llu flags %#x\n", n, n ? handles[0] : 0, (long long)timeout_nsec,
 	    (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
@@ -296,17 +304,17 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t timeout_nsec, 
 			return 0;
 		}
 		if (r != 0 && (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL))
-			return -1;
+			return -errno;	/* libdrm returns -errno (panthor_kmod tests ret != -ETIME) */
 	}
 	if (first)
 		*first = 0;
-	return (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? 0 : fail(ETIME);
+	return (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? 0 : (errno = ETIME, -ETIME);
 }
 
 int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned n, int64_t timeout_nsec, unsigned flags, uint32_t *first)
 {
 	(void)fd;
-	dbg("sweet_drm_csf: SyncobjTimelineWait n %u h0 %u p0 %llu abs %lld now %llu flags %#x\n", n, n ? handles[0] : 0,
+	trc("sweet_drm_csf: SyncobjTimelineWait n %u h0 %u p0 %llu abs %lld now %llu flags %#x\n", n, n ? handles[0] : 0,
 	    (unsigned long long)(n && points ? points[0] : 0), (long long)timeout_nsec, (unsigned long long)now_ns(), flags);
 	for (unsigned i = 0; i < n; i++) {
 		pthread_mutex_lock(&lk);
@@ -319,11 +327,11 @@ int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned
 			return 0;
 		}
 		if (r != 0 && (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL))
-			return -1;
+			return -errno;	/* libdrm returns -errno (panthor_kmod tests ret != -ETIME) */
 	}
 	if (first)
 		*first = 0;
-	return (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? 0 : fail(ETIME);
+	return (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? 0 : (errno = ETIME, -ETIME);
 }
 
 int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t n)
@@ -389,7 +397,7 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 	if (!dst || dst > MAX_SYNC || !src || src > MAX_SYNC)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
-	dbg("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
+	trc("sweet_drm_csf: transfer so %u p%llu -> so %u p%llu: src val %llu pending grp %u seq %llu -> %llu\n", src, (unsigned long long)src_point,
 	    dst, (unsigned long long)dst_point, (unsigned long long)so[src].val, so[src].grp, (unsigned long long)so[src].seq,
 	    (unsigned long long)so[src].pend_val);
 	if (so[src].grp) {
@@ -449,7 +457,7 @@ int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
 	sf[i].grp = so[h].grp;
 	sf[i].seq = so[h].seq;
 	sf[i].signaled = !so[h].grp;	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
-	dbg("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu%s\n", h, pfd[0], sf[i].grp, (unsigned long long)sf[i].seq,
+	trc("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu%s\n", h, pfd[0], sf[i].grp, (unsigned long long)sf[i].seq,
 	    sf[i].signaled ? " (signaled)" : "");
 	pthread_mutex_unlock(&lk);
 	*s = pfd[0];
@@ -480,7 +488,7 @@ int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
 			so[h].seq = sf[i].seq;
 			so[h].pend_val = 1;
 		}
-		dbg("sweet_drm_csf: import syncfile fd %d -> so %u grp %u seq %llu\n", s, h, so[h].grp, (unsigned long long)so[h].seq);
+		trc("sweet_drm_csf: import syncfile fd %d -> so %u grp %u seq %llu\n", s, h, so[h].grp, (unsigned long long)so[h].seq);
 		pthread_mutex_unlock(&lk);
 		return 0;
 	}
@@ -552,9 +560,9 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 	if (!bo[h].cpu) {
 		kern_return_t kr;
 
-		dbg("sweet_drm_csf: map bo %u enter\n", h);
+		trc("sweet_drm_csf: map bo %u enter\n", h);
 		kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
-		dbg("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
+		trc("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
 		if (kr)
 			return (errno = ENOMEM, MAP_FAILED);
 		bo[h].cpu = (void *)(uintptr_t)addr;
@@ -657,7 +665,7 @@ static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g
 			if (so_wait_point(op->handle, point, now_ns() + 10000000000ull) != 0)
 				return -1;
 		} else if (!wait && is_signal) {
-			dbg("sweet_drm_csf: signal so %u point %llu (grp %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
+			trc("sweet_drm_csf: signal so %u point %llu (grp %u seq %llu; was val %llu pending seq %llu -> %llu)\n", op->handle,
 			    (unsigned long long)point, g, (unsigned long long)seq, (unsigned long long)so[op->handle].val,
 			    (unsigned long long)so[op->handle].seq, (unsigned long long)so[op->handle].pend_val);
 			if (g && seq) {
@@ -728,7 +736,7 @@ static int group_submit(struct drm_panthor_group_submit *s)
 				return fail(kr_errno(kr));
 			}
 			seq = grp[g].last_seq = out;
-			dbg("sweet_drm_csf: submit group %u stream %#llx size %u -> seq %llu\n", g, (unsigned long long)q->stream_addr,
+			trc("sweet_drm_csf: submit group %u stream %#llx size %u -> seq %llu\n", g, (unsigned long long)q->stream_addr,
 			    q->stream_size, (unsigned long long)seq);
 		}
 		if (run_syncs(&q->syncs, 0, seq ? g : 0, seq))
@@ -751,14 +759,14 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 	if (!id || !h->chunk_size || (h->chunk_size & 0xFFF) || !h->initial_chunk_count)
 		return fail(EINVAL);
 	total = 0x4000 + (uint64_t)h->chunk_size * h->initial_chunk_count;	/* context page (16 KiB kernel page) + chunks */
-	dbg("sweet_drm_csf: heap %u: chunk %#x x %u (max %u, target %u) = %#llx bytes\n", id, h->chunk_size, h->initial_chunk_count,
+	trc("sweet_drm_csf: heap %u: chunk %#x x %u (max %u, target %u) = %#llx bytes\n", id, h->chunk_size, h->initial_chunk_count,
 	    h->max_chunks, h->target_in_flight, (unsigned long long)total);
 	in[0] = total;
 	if (call(1, in, 1, out, 2)) {
 		dbg("sweet_drm_csf: heap %u: boNew failed\n", id);
 		return fail(ENOMEM);
 	}
-	dbg("sweet_drm_csf: heap %u: bo %llu len %#llx\n", id, (unsigned long long)out[0], (unsigned long long)out[1]);
+	trc("sweet_drm_csf: heap %u: bo %llu len %#llx\n", id, (unsigned long long)out[0], (unsigned long long)out[1]);
 	va = HEAP_VA + (uint64_t)id * HEAP_STRIDE;
 	in[0] = out[0]; in[1] = 0; in[2] = va; in[3] = out[1]; in[4] = 3;	/* RD|WR, NX */
 	if (call(3, in, 5, NULL, 0)) {
@@ -767,14 +775,14 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 		call(2, &c, 1, NULL, 0);
 		return fail(ENOMEM);
 	}
-	dbg("sweet_drm_csf: heap %u: bound at %#llx\n", id, (unsigned long long)va);
+	trc("sweet_drm_csf: heap %u: bound at %#llx\n", id, (unsigned long long)va);
 	bo[out[0]].size = out[1];
 	cpu = bo_map_locked((uint32_t)out[0]);
 	if (cpu == MAP_FAILED) {
 		dbg("sweet_drm_csf: heap %u: CPU map failed\n", id);
 		return fail(ENOMEM);
 	}
-	dbg("sweet_drm_csf: heap %u: CPU map %p\n", id, (void *)cpu);
+	trc("sweet_drm_csf: heap %u: CPU map %p\n", id, (void *)cpu);
 	memset(cpu, 0, 0x4000);	/* heap context (HEAP_CONTEXT_SIZE 32, stride = L2 line), zero */
 	for (uint32_t c = 0; c < h->initial_chunk_count; c++) {	/* chunk c links to chunk c-1 (panthor_alloc_heap_chunk: newest chunk is the list head) */
 		uint64_t *hdr = (uint64_t *)(cpu + 0x4000 + (uint64_t)c * h->chunk_size);
@@ -783,7 +791,7 @@ static int heap_create(struct drm_panthor_tiler_heap_create *h)
 		if (c)
 			hdr[0] = ((va + 0x4000 + (uint64_t)(c - 1) * h->chunk_size) & ~0xFFFull) | (h->chunk_size >> 12);
 	}
-	dbg("sweet_drm_csf: heap %u: chunks linked, done\n", id);
+	trc("sweet_drm_csf: heap %u: chunks linked, done\n", id);
 	heap[id].used = 1;
 	heap[id].bo = (uint32_t)out[0];
 	heap[id].va = va;
@@ -811,7 +819,7 @@ static unsigned trace_n;
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
 	if (trace_n++ < 400)
-		dbg("sweet_drm_csf: ioctl %u nr %#lx\n", trace_n, request & 0xFFul);
+		trc("sweet_drm_csf: ioctl %u nr %#lx\n", trace_n, request & 0xFFul);
 	int r = 0;
 
 	(void)fd;

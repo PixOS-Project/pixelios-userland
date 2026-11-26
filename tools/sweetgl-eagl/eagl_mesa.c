@@ -103,12 +103,15 @@ static bool fs_validate_egl_image(struct pipe_frontend_screen *fs, void *image)
    return image != NULL;
 }
 
-/* called unconditionally by st_api_create_context [src st_manager.c:1075] */
+/* called unconditionally by st_api_create_context [src st_manager.c:1075] (Mesa 26.2.5). Mesa 26.3.1 (the cheetah build,
+ * tools/mesa-csf) has no pipe_frontend_screen::get_param / enum st_manager_param any more: built with -DSWEETGL_NO_GET_PARAM there. */
+#ifndef SWEETGL_NO_GET_PARAM
 static int fs_get_param(struct pipe_frontend_screen *fs, enum st_manager_param p)
 {
    (void)fs; (void)p;
    return 0;
 }
+#endif
 
 /* frame capture (fcap_impl.c, included at the end of this file) */
 static void fcap_install(struct pipe_screen *scr);
@@ -133,7 +136,9 @@ static int screen_up(void)
    S.fscreen.screen = scr;
    S.fscreen.get_egl_image = fs_get_egl_image;
    S.fscreen.validate_egl_image = fs_validate_egl_image;
+#ifndef SWEETGL_NO_GET_PARAM
    S.fscreen.get_param = fs_get_param;
+#endif
    fcap_install(scr);   /* no-op unless /private/var/dev/fcap-on (or SWEETGL_FCAP=1); must run before the first context */
    S.up = 1;
    return 0;
