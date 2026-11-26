@@ -106,6 +106,10 @@ static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
 
+int sweet_drm_csf_log(const char *line, size_t n);	/* for the test: its result lines through the same path as the trace */
+static int dbg_klog(const char *b, size_t n);
+int sweet_drm_csf_log(const char *line, size_t n) { return dbg_klog(line, n); }
+
 /* selector 10 of SweetMaliCSF (0426): one trace line through IOLog; -1 = not open yet or refused (the caller falls back to /dev/console) */
 static int dbg_klog(const char *b, size_t n)
 {

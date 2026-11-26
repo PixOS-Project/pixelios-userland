@@ -30,6 +30,7 @@ struct pipe_screen *panfrost_drm_screen_create(int fd, const struct pipe_screen_
 int sweet_drm_csf_open(void);
 
 static int con = -1;
+int sweet_drm_csf_log(const char *line, size_t n);
 static void say(const char *fmt, ...)
 {
 	char b[512];
@@ -47,6 +48,8 @@ static void say(const char *fmt, ...)
 		n = (int)sizeof(b) - 13;
 	n += 11;
 	b[n++] = '\n';
+	if (n <= 255 && sweet_drm_csf_log(b, (size_t)n) == 0)	/* kernel log (SweetMaliCSF selector 10): console writes were dropped */
+		return;
 	if (con < 0)
 		con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	(void)!write(con >= 0 ? con : 2, b, (size_t)n);
