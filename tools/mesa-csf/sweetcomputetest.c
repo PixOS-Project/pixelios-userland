@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -30,6 +31,14 @@ struct pipe_screen *panfrost_drm_screen_create(int fd, const struct pipe_screen_
 int sweet_drm_csf_open(void);
 
 static int con = -1;
+static uint64_t now_us(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000ull + (uint64_t)t.tv_nsec / 1000;
+}
+
 int sweet_drm_csf_log(const char *line, size_t n);
 static void say(const char *fmt, ...)
 {
@@ -189,5 +198,63 @@ int main(void)
 	say("buf[0..3] = %u %u %u %u, buf[63] = %u", p[0], p[1], p[2], p[3], p[N - 1]);
 	pipe_buffer_unmap(ctx, xfer);
 	say("SUMMARY %s (%u of %u words wrong)", bad ? "FAILED" : "PASS", bad, N);
-	return bad ? 1 : 0;
+	if (bad)
+		return 1;
+	/*
+	 * Repeat loop (d3 FLUSH_CACHE2 stall study, 2026-11-26): the stall is timing dependent (3 of 3 runs needed a kernel kick,
+	 * then 0 of 3 after an unrelated timing change), so one dispatch per boot cannot show whether a kernel change removes it.
+	 * LOOP_N dispatches, each with its own fence; the kernel counts its kicks.
+	 */
+	{
+		enum { LOOP_N = 50 };
+		unsigned pass = 0, fail = 0;
+		uint64_t worst = 0, t_all = now_us();
+
+		screen->fence_reference(screen, &fence, NULL);
+		for (unsigned k = 0; k < LOOP_N; k++) {
+			uint32_t fill[N];
+			struct pipe_grid_info g;
+			struct pipe_fence_handle *f = NULL;
+			uint64_t t0, dt;
+			unsigned wrong = 0;
+
+			memset(fill, 0xEE, sizeof(fill));
+			pipe_buffer_write(ctx, buf, 0, sizeof(fill), fill);
+			memset(&g, 0, sizeof(g));
+			g.work_dim = 1;
+			g.block[0] = N; g.block[1] = 1; g.block[2] = 1;
+			g.grid[0] = 1; g.grid[1] = 1; g.grid[2] = 1;
+			t0 = now_us();
+			ctx->launch_grid(ctx, &g);
+			ctx->flush(ctx, &f, 0);
+			if (!f || !screen->fence_finish(screen, NULL, f, 2000000000ull)) {
+				say("LOOP %u: FAIL fence", k);
+				fail++;
+				if (f)
+					screen->fence_reference(screen, &f, NULL);
+				continue;
+			}
+			dt = now_us() - t0;
+			if (dt > worst)
+				worst = dt;
+			screen->fence_reference(screen, &f, NULL);
+			p = pipe_buffer_map(ctx, buf, PIPE_MAP_READ, &xfer);
+			if (!p) {
+				fail++;
+				continue;
+			}
+			for (unsigned i = 0; i < N; i++)
+				wrong += p[i] != i * 3 + 7;
+			pipe_buffer_unmap(ctx, xfer);
+			if (wrong) {
+				say("LOOP %u: %u words wrong", k, wrong);
+				fail++;
+			} else {
+				pass++;
+			}
+		}
+		say("LOOP n=%u pass=%u fail=%u worst %llu us total %llu ms", (unsigned)LOOP_N, pass, fail, (unsigned long long)worst,
+		    (unsigned long long)((now_us() - t_all) / 1000));
+		return fail ? 1 : 0;
+	}
 }
