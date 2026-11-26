@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "drm-uapi/drm.h"
@@ -35,7 +36,13 @@
 #include "xf86drm.h"
 #include "darwin_drm.h"
 
-/* one write per line straight to /dev/console (the kernel/USB log): stderr of a launchd job did not reach it (observed, run csf14) */
+/*
+ * One line to the kernel log. Once the user client is open the line goes through its selector 10 (IOLog, kernel patch 0426): the
+ * /dev/console path (O_NONBLOCK) dropped most of the emulation's lines once the console buffer was full (run 2026-11-26: the kernel
+ * trace showed BOs 7..14 being created while not one emulation line arrived). Before the client is open, and if that call fails:
+ * one write per line straight to /dev/console (stderr of a launchd job did not reach it, observed run csf14).
+ */
+static int dbg_klog(const char *b, size_t n);
 static void dbg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dbg(const char *fmt, ...)
 {
@@ -51,6 +58,8 @@ static void dbg(const char *fmt, ...)
 		return;
 	if (n >= (int)sizeof(b))
 		n = (int)sizeof(b) - 1;
+	if (dbg_klog(b, (size_t)n) == 0)
+		return;
 	if (con < 0)
 		con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	if (con >= 0)
@@ -97,11 +106,29 @@ static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
 
 static int fail(int e) { errno = e; return -1; }
 
+/* selector 10 of SweetMaliCSF (0426): one trace line through IOLog; -1 = not open yet or refused (the caller falls back to /dev/console) */
+static int dbg_klog(const char *b, size_t n)
+{
+	if (!conn || !pIOConnectCallMethod || n == 0 || n > 255)
+		return -1;
+	return pIOConnectCallMethod(conn, 10, NULL, 0, b, n, NULL, NULL, NULL, NULL) ? -1 : 0;
+}
+
 static kern_return_t call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
 {
+	static unsigned traced;
 	uint32_t n = nout;
+	kern_return_t kr;
+	int tr = sel != 8 && traced < 300;	/* d3 diagnostics: every user-client call except the wait poll, enter + return */
 
-	return pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
+	if (tr) {
+		traced++;
+		dbg("sweet_drm_csf: call %u sel %u in0 %#llx enter\n", traced, sel, nin ? (unsigned long long)in[0] : 0ull);
+	}
+	kr = pIOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, out ? &n : NULL, NULL, NULL);
+	if (tr)
+		dbg("sweet_drm_csf: call sel %u -> %#x\n", sel, kr);
+	return kr;
 }
 
 static int kr_errno(kern_return_t kr)
@@ -357,8 +384,83 @@ int drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, u
 
 int drmSyncobjHandleToFD(int fd, uint32_t h, int *o) { (void)fd; (void)h; (void)o; return fail(ENOSYS); }
 int drmSyncobjFDToHandle(int fd, int o, uint32_t *h) { (void)fd; (void)o; (void)h; return fail(ENOSYS); }
-int drmSyncobjImportSyncFile(int fd, uint32_t h, int s) { (void)fd; (void)h; (void)s; return fail(ENOSYS); }
-int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s) { (void)fd; (void)h; (void)s; return fail(ENOSYS); }
+/*
+ * Sync files. Linux hands out a dma-fence fd; here a sync file is the read end of a pipe (unique inode, so a reused fd number cannot
+ * match an old entry) plus a snapshot of the exported syncobj's state: pending on (group, seqno) or already signaled. Mesa's only use
+ * so far is panfrost_fence_create: export ctx->syncobj, import into a fresh binary syncobj, close the fd, wait on the syncobj
+ * (pan_fence.c). Without it every fence was NULL and the compute test failed with "export failed" (run 2026-11-26).
+ */
+#define MAX_SYNCFILE 64
+static struct { int fd; ino_t ino; uint32_t grp; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
+static unsigned sf_next;
+
+int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
+{
+	int pfd[2];
+	struct stat st;
+	unsigned i;
+
+	(void)fd;
+	if (!h || h > MAX_SYNC || !s)
+		return fail(EINVAL);
+	if (pipe(pfd) != 0)
+		return -1;
+	close(pfd[1]);
+	if (fstat(pfd[0], &st) != 0) {
+		close(pfd[0]);
+		return -1;
+	}
+	pthread_mutex_lock(&lk);
+	if (!so[h].used) {
+		pthread_mutex_unlock(&lk);
+		close(pfd[0]);
+		return fail(EINVAL);
+	}
+	i = sf_next++ % MAX_SYNCFILE;
+	sf[i].fd = pfd[0];
+	sf[i].ino = st.st_ino;
+	sf[i].grp = so[h].grp;
+	sf[i].seq = so[h].seq;
+	sf[i].signaled = !so[h].grp;	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
+	dbg("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu%s\n", h, pfd[0], sf[i].grp, (unsigned long long)sf[i].seq,
+	    sf[i].signaled ? " (signaled)" : "");
+	pthread_mutex_unlock(&lk);
+	*s = pfd[0];
+	return 0;
+}
+
+int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
+{
+	struct stat st;
+
+	(void)fd;
+	if (!h || h > MAX_SYNC || fstat(s, &st) != 0)
+		return fail(EINVAL);
+	pthread_mutex_lock(&lk);
+	for (unsigned i = 0; i < MAX_SYNCFILE; i++) {
+		if (sf[i].ino == 0 || sf[i].fd != s || sf[i].ino != st.st_ino)
+			continue;
+		if (!so[h].used) {
+			pthread_mutex_unlock(&lk);
+			return fail(EINVAL);
+		}
+		/* binary semantics, as a dma-fence import into a syncobj: point 1 once the snapshot's job is done */
+		if (sf[i].signaled) {
+			so[h].val = so[h].val ? so[h].val : 1;
+			so[h].grp = 0;
+		} else {
+			so[h].grp = sf[i].grp;
+			so[h].seq = sf[i].seq;
+			so[h].pend_val = 1;
+		}
+		dbg("sweet_drm_csf: import syncfile fd %d -> so %u grp %u seq %llu\n", s, h, so[h].grp, (unsigned long long)so[h].seq);
+		pthread_mutex_unlock(&lk);
+		return 0;
+	}
+	pthread_mutex_unlock(&lk);
+	dbg("sweet_drm_csf: import syncfile fd %d: not one of ours\n", s);
+	return fail(EINVAL);
+}
 int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p) { (void)fd; (void)h; (void)f; (void)p; return fail(ENOSYS); }
 int drmPrimeFDToHandle(int fd, int p, uint32_t *h) { (void)fd; (void)p; (void)h; return fail(ENOSYS); }
 
@@ -421,7 +523,12 @@ static void *bo_map_locked(uint32_t h)	/* caller holds lk */
 	uint64_t addr = 0, sz = 0;
 
 	if (!bo[h].cpu) {
-		if (pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS))
+		kern_return_t kr;
+
+		dbg("sweet_drm_csf: map bo %u enter\n", h);
+		kr = pIOConnectMapMemory64(conn, h, mach_task_self_, &addr, &sz, MAP_OPTS);
+		dbg("sweet_drm_csf: map bo %u -> %#x addr %#llx size %#llx\n", h, kr, (unsigned long long)addr, (unsigned long long)sz);
+		if (kr)
 			return (errno = ENOMEM, MAP_FAILED);
 		bo[h].cpu = (void *)(uintptr_t)addr;
 	}
