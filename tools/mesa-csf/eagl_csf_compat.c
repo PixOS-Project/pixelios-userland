@@ -5,14 +5,18 @@
  */
 #include <errno.h>
 #include <stdint.h>
+#include <unistd.h>
 
 int sweet_drm_csf_open(void);
 int sweet_drm_csf_register_surface(int fd, uint32_t id, uint64_t size);
 void sweet_drm_csf_unregister_surface(int fd);
 
+/* A dup, as the gs101 emulation returns: callers close it (dylib_main.m's probe does), and the CSF emulation's own device fd must stay open. */
 int sweet_drm_mali_open(void)
 {
-	return sweet_drm_csf_open();
+	int fd = sweet_drm_csf_open();
+
+	return fd < 0 ? -1 : dup(fd);
 }
 
 int sweet_drm_mali_register_surface(int fd, uint32_t iosurface_id, uint64_t size)
@@ -33,4 +37,22 @@ int sweet_drm_mali_release_surface(uint32_t id)
 {
 	(void)id;
 	return 0;
+}
+
+/*
+ * The EAGL shim's import hook (eagl_objc.m import_surface): on gs101 kernel selector 5 maps the surface and returns its GPU VA. On CSF Mesa binds
+ * the imported BO itself (drmPrimeFDToHandle -> selector 11 at first use), so eagl only needs a nonzero value that is stable per surface
+ * (eagl_core surf_ok and the eagl_mesa import cache key): the surface id. Nothing is imported here, so there is nothing to release.
+ */
+int sweet_gl_kernel_import(uint32_t surface_id, uint64_t *va)
+{
+	if (!va || surface_id == 0)
+		return -EINVAL;
+	*va = surface_id;
+	return 0;
+}
+
+/* gli_table.c's glFlush/glFinish exit hook (weak there) feeds the gs101 lag-phase witness of sweet_drm_mali.c; nothing to record on CSF. */
+void sweet_lagph_flush_exit(void)
+{
 }
