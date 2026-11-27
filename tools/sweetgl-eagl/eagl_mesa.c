@@ -295,6 +295,7 @@ static struct cent {
    uint32_t fmt;   /* IOSurface pixel format (LOWCLK real-flush: 'b3a8' = a display surface) */
 } cache[CACHE_N];
 static unsigned long tick;
+static uint32_t pt_pending;   /* panel twins: the display surface ('b3a8') CA attached last; scaled at the next glFlush (run e4b: CA unbinds before glFlush) */
 
 static void cache_drop(struct cent *e)
 {
@@ -584,6 +585,8 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    _mesa_GetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
    _mesa_BindTexture(GL_TEXTURE_2D, tex);
    int r = bind_to_current_texture(surf);
+   if (!r && surf->format == FOURCC_B3A8)
+      pt_pending = surf->id;
    if (!r && surf->format == 0) {   /* ALL-ON T-28: ABGR8 CPU images (see abgr_after_attach) */
       unsigned saved = gl_hint;
       gl_hint = 0;
@@ -765,7 +768,7 @@ int sweet_mesa_draw_is_display(void)
 #define PT_MAX 4
 static struct { uint32_t disp; IOSurfaceRef surf; struct pipe_resource *res; } pt[PT_MAX];
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
-static uint32_t pt_conn, pt_sw, pt_sh;
+static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
 static int (*pt_call)(uint32_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 
 static void pt_off(const char *why, int e)
@@ -795,6 +798,8 @@ static int pt_setup(void)
       return r ? -EIO : -ENOTSUP;   /* selector 120 missing (kernel without 0427) or the image is not scaled */
    pt_sw = (uint32_t)out[4];
    pt_sh = (uint32_t)out[5];
+   pt_lw = (uint32_t)out[2];
+   pt_lh = (uint32_t)out[3];
    fprintf(stderr, "sweetgl: panel twin ON: panel %llux%llu, logical %llux%llu, twin %ux%u at %lld,%lld\n", (unsigned long long)out[0],
            (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3], pt_sw, pt_sh, (long long)out[6], (long long)out[7]);
    return 0;
@@ -810,8 +815,15 @@ static struct pipe_resource *pt_twin(uint32_t disp)
       if (!pt[i].res && slot < 0)
          slot = i;
    }
-   if (slot < 0)
-      return NULL;   /* CA uses two or three display surfaces; more is unexpected: those keep the CPU scaling copy */
+   if (slot < 0) {   /* full (CA re-created its display surfaces): drop the oldest pair, kernel first */
+      slot = (int)(pt_next_evict++ % PT_MAX);
+      uint64_t in[2] = { pt[slot].disp, 0 };
+      (void)pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+      pipe_resource_reference(&pt[slot].res, NULL);
+      CFRelease(pt[slot].surf);
+      fprintf(stderr, "sweetgl: panel twin: dropped the pair of display surface %u\n", pt[slot].disp);
+      memset(&pt[slot], 0, sizeof(pt[slot]));
+   }
    int32_t w = (int32_t)pt_sw, h = (int32_t)pt_sh, bpe = 4, bpr = (int32_t)((pt_sw * 4 + 63) & ~63u), fmt = 0x42475241;   /* 'BGRA' */
    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
    const struct { CFStringRef k; int32_t *v; } kv[] = { { kIOSurfaceWidth, &w }, { kIOSurfaceHeight, &h }, { kIOSurfaceBytesPerElement, &bpe },
@@ -855,17 +867,31 @@ int sweet_mesa_panel_twin(void);
 int sweet_mesa_panel_twin(void)
 {
    GET_CURRENT_CONTEXT(ctx);
-   if (pt_state < 0 || !ctx || !ctx->DrawBuffer || !ctx->pipe)
+   static unsigned diag;   /* run e4 (20261127T095818Z): no twin was ever made and nothing said why; the first calls now say what is bound */
+   if (pt_state < 0 || !ctx || !ctx->DrawBuffer || !ctx->pipe) {
+      if (diag < 12) { diag++; fprintf(stderr, "sweetgl: panel twin skip: state %d ctx %p draw %p pipe %p\n", pt_state, (void *)ctx, ctx ? (void *)ctx->DrawBuffer : NULL, ctx ? (void *)ctx->pipe : NULL); }
       return 0;
+   }
+   /*
+    * Which display surface did this frame render? CA attaches its display surface (attachImage, every frame) and unbinds the framebuffer
+    * before glFlush (run e4b: 12 of 12 flushes had fbo 0), so the draw target says nothing: take the display surface attached last.
+    */
    const struct gl_renderbuffer_attachment *att = &ctx->DrawBuffer->Attachment[BUFFER_COLOR0];
-   if (att->Type != 0x1702 /* GL_TEXTURE */ || !att->Texture || !att->Texture->pt)
-      return 0;
    struct cent *e = NULL;
-   for (int i = 0; i < CACHE_N; i++)
-      if (cache[i].res && cache[i].res == att->Texture->pt && cache[i].fmt == FOURCC_B3A8)
-         e = &cache[i];
-   if (!e)
+   if (att->Type == 0x1702 /* GL_TEXTURE */ && att->Texture && att->Texture->pt)
+      for (int i = 0; i < CACHE_N; i++)
+         if (cache[i].res && cache[i].res == att->Texture->pt && cache[i].fmt == FOURCC_B3A8)
+            e = &cache[i];
+   if (!e && pt_pending)
+      for (int i = 0; i < CACHE_N; i++)
+         if (cache[i].res && cache[i].id == pt_pending && cache[i].fmt == FOURCC_B3A8)
+            e = &cache[i];
+   if (!e) {
+      if (diag < 12) { diag++; fprintf(stderr, "sweetgl: panel twin skip: draw fbo %u color0 type 0x%x, no display surface attached since the last flush (pending %u)\n",
+                                       ctx->DrawBuffer->Name, (unsigned)att->Type, pt_pending); }
       return 0;
+   }
+   pt_pending = 0;
    if (pt_state == 0) {
       int r = pt_setup();
       if (r) {
@@ -874,6 +900,8 @@ int sweet_mesa_panel_twin(void)
       }
       pt_state = 1;
    }
+   if (e->w != pt_lw || e->h != pt_lh)
+      return 0;   /* not full-screen: the kernel twin path is for full-screen layers only */
    struct pipe_resource *dst = pt_twin(e->id);
    if (!dst)
       return 0;
