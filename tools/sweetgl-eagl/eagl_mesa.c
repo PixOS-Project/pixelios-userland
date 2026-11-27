@@ -250,6 +250,31 @@ static int upload_surface(const struct sweet_gl_surface *s, enum pipe_format pf)
          memcpy(dst, src, (size_t)s->w * bpp);
       }
    }
+   /*
+    * env SWEETGL_LUMEXPAND=1 (cheetah 2026-11-27, Control Center glyphs drawn as stripes): the legacy ALPHA / LUMINANCE / LUMINANCE_ALPHA uploads are
+    * expanded to RGBA8 on the CPU with exactly their GL sampling values (A -> 0,0,0,A; L -> L,L,L,1; LA -> L,L,L,A), so Mesa's emulation of these
+    * formats on Valhall v10 (Mesa 26.3.1) is bypassed. Off by default (gs101 keeps its path).
+    */
+   {
+      static int lx = -1;
+      if (lx < 0) { const char *e = getenv("SWEETGL_LUMEXPAND"); lx = e && e[0] == '1'; if (lx) fprintf(stderr, "sweetgl: LUMEXPAND on: A8/L8/LA8 copy uploads go in as RGBA8\n"); }
+      if (lx && (pf == PIPE_FORMAT_A8_UNORM || pf == PIPE_FORMAT_L8_UNORM || pf == PIPE_FORMAT_L8A8_UNORM)) {
+         unsigned char *t4 = malloc((size_t)s->w * s->h * 4);
+         if (!t4) { free(tmp); return -ENOMEM; }
+         for (size_t i = 0; i < (size_t)s->w * s->h; i++) {
+            unsigned char l = 0, a = 255;
+            if (pf == PIPE_FORMAT_A8_UNORM) a = tmp[i];
+            else if (pf == PIPE_FORMAT_L8_UNORM) l = tmp[i];
+            else { l = tmp[2 * i]; a = tmp[2 * i + 1]; }
+            t4[4 * i] = l; t4[4 * i + 1] = l; t4[4 * i + 2] = l; t4[4 * i + 3] = a;
+         }
+         free(tmp);
+         tmp = t4;
+         bpp = 4;
+         ifmt = 0x8058;   /* GL_RGBA8 */
+         fmt = 0x1908;    /* GL_RGBA */
+      }
+   }
    {  /* diagnostic (research 61): how much of the surface carries data when it is copied; the first uploads only */
       static unsigned nz_logged, nz_small;
       /* glyph masks (sprint GPU 2026-11-10: the App Library magnifier / keyboard / tab-bar symbols are small LA08 copy-path surfaces): every
