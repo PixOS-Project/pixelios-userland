@@ -200,11 +200,11 @@ static void hook_compressedtexsubimage2d(void *rctx, unsigned target, int level,
 enum { STL_DRAW, STL_LINK, STL_TEXIMG, STL_SURF, STL_FLUSH, STL_N };
 static int stl_on = -1;
 static unsigned long long stl_ns[STL_N], stl_last_exit;
-static unsigned stl_cnt[STL_N], stl_lines;
+static unsigned stl_cnt[STL_N];
 static unsigned long long ft_now(void);
 static int stl_enabled(void)
 {
-	if (stl_on < 0) { const char *e = getenv("SWEETGL_STALL"); stl_on = e && e[0] == '1'; if (stl_on) fprintf(stderr, "SWEETGL: STALL witness on (frames > 80 ms)\n"); }
+	if (stl_on < 0) { const char *e = getenv("SWEETGL_STALL"); stl_on = e && e[0] == '1'; if (stl_on) fprintf(stderr, "SWEETGL: STALL witness on (late frames inside animations, PACE every 2 s)\n"); }
 	return stl_on;
 }
 unsigned long long sweet_stall_now(void);
@@ -217,19 +217,36 @@ void sweet_stall_add(int k, unsigned long long t0)
 	stl_ns[k] += t1 > t0 ? t1 - t0 : 0;
 	stl_cnt[k]++;
 }
+static unsigned long long stl_prev_gap;
+static unsigned stl_anim_lines;
 static void stl_frame(unsigned long long t1)
 {
 	if (stl_on != 1) return;
-	if (stl_last_exit && t1 > stl_last_exit && t1 - stl_last_exit > 80000000ull && stl_lines < 400) {
-		unsigned long long gap = t1 - stl_last_exit, sum = 0;
-		for (int k = 0; k < STL_N; k++) sum += stl_ns[k];
-		stl_lines++;
-		fprintf(stderr, "SWEETGL: STALL gap_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu\n",
-		    gap / 1000000, stl_ns[STL_FLUSH] / 1000000, stl_ns[STL_DRAW] / 1000000, stl_cnt[STL_DRAW], stl_ns[STL_LINK] / 1000000, stl_cnt[STL_LINK],
-		    stl_ns[STL_TEXIMG] / 1000000, stl_cnt[STL_TEXIMG], stl_ns[STL_SURF] / 1000000, stl_cnt[STL_SURF], gap > sum ? (gap - sum) / 1000000 : 0);
+	unsigned long long gap = stl_last_exit && t1 > stl_last_exit ? t1 - stl_last_exit : 0, sum = 0;
+	for (int k = 0; k < STL_N; k++) sum += stl_ns[k];
+	/* in an animation: the frame before came on time (< 34 ms) and this one took > 40 ms (cheetah f17: the user feels stutters on
+	 * home-screen page switches and app launches; idle gaps, where CA turned its vsync off, are not stutters and are not printed here) */
+	if (gap > 40000000ull && stl_prev_gap && stl_prev_gap < 34000000ull && stl_anim_lines < 600) {
+		stl_anim_lines++;
+		fprintf(stderr, "SWEETGL: STALL-ANIM t_ms %llu gap_ms %llu prev_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu\n",
+		    t1 / 1000000, gap / 1000000, stl_prev_gap / 1000000, stl_ns[STL_FLUSH] / 1000000, stl_ns[STL_DRAW] / 1000000, stl_cnt[STL_DRAW],
+		    stl_ns[STL_LINK] / 1000000, stl_cnt[STL_LINK], stl_ns[STL_TEXIMG] / 1000000, stl_cnt[STL_TEXIMG], stl_ns[STL_SURF] / 1000000, stl_cnt[STL_SURF],
+		    gap > sum ? (gap - sum) / 1000000 : 0);
+	}
+	/* every 2 s a summary of the animated frames: count, how many were late (> 20 ms), sum of lateness */
+	{
+		static unsigned long long win0, late_ms_sum;
+		static unsigned frames, late;
+		if (stl_prev_gap && stl_prev_gap < 34000000ull && gap) { frames++; if (gap > 20000000ull) { late++; late_ms_sum += gap / 1000000; } }
+		if (!win0) win0 = t1;
+		if (t1 - win0 >= 2000000000ull) {
+			if (frames >= 10) fprintf(stderr, "SWEETGL: PACE t_ms %llu animated_frames %u late_gt20ms %u late_ms_sum %llu\n", t1 / 1000000, frames, late, late_ms_sum);
+			win0 = t1; frames = late = 0; late_ms_sum = 0;
+		}
 	}
 	memset(stl_ns, 0, sizeof stl_ns);
 	memset(stl_cnt, 0, sizeof stl_cnt);
+	stl_prev_gap = gap;
 	stl_last_exit = t1;
 }
 
@@ -585,6 +602,12 @@ static void hook_linkprogram_rect(void *rctx, unsigned program)
 	unsigned long long stl_t0 = sweet_stall_now();
 	((void (*)(void *, unsigned))rect_next_lp)(rctx, program);
 	sweet_stall_add(STL_LINK, stl_t0);
+	if (stl_t0) {   /* stall witness: cumulative link time of the process (disk shader cache check: a warm cache cuts it, cheetah 2026-11-27) */
+		static unsigned long long lsum;
+		static unsigned ln;
+		lsum += sweet_stall_now() - stl_t0;
+		if (++ln <= 10 || ln % 20 == 0) fprintf(stderr, "SWEETGL: LINKSUM links %u total_ms %llu avg_us %llu\n", ln, lsum / 1000000, lsum / 1000 / ln);
+	}
 	if (sh_ctx_ok(rctx)) {
 		int st = 0, i, n = 0;
 		struct rprog r;
