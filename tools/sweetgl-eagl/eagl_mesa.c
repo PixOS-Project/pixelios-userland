@@ -581,6 +581,8 @@ void sgl_abgr_on_fbo(unsigned tex)
    }
 }
 
+extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
+
 static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct sweet_gl_surface *surf, int inverted)
 {
    (void)user; (void)bctx;
@@ -612,6 +614,13 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    int r = bind_to_current_texture(surf);
    if (!r && surf->format == FOURCC_B3A8)
       pt_pending = surf->id;
+   /*
+    * CSF (cheetah, run f7 20261127): Control Center glyphs that CA draws with the CPU into small surfaces and attaches (format 0 / BGRA icons) came out
+    * striped: the GPU read DRAM while part of the CPU's writes were still in its cache. Clean them here as texImageIOSurface does; CA's own render
+    * targets ('b3a8' display surfaces, 'w30r' intermediates) are written by the GPU and are skipped (cost: they are large and attached every frame).
+    */
+   if (!r && sweet_gl_surface_cpu_written && surf->format != FOURCC_B3A8 && surf->format != FOURCC_W30R && surf->len <= (4u << 20))
+      (void)sweet_gl_surface_cpu_written(surf->id);
    if (!r && surf->format == 0) {   /* ALL-ON T-28: ABGR8 CPU images (see abgr_after_attach) */
       unsigned saved = gl_hint;
       gl_hint = 0;
@@ -622,8 +631,6 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    _mesa_BindTexture(GL_TEXTURE_2D, (unsigned)prev);
    return r;
 }
-
-extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
 
 static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_surface *surf, uint32_t target,
                                 uint32_t internalformat, uint32_t w, uint32_t h, uint32_t format, uint32_t type,
