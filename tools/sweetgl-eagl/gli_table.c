@@ -958,6 +958,57 @@ static void hook_bindtexture(void *rctx, unsigned target, unsigned tex)
 	}
 	((void (*)(void *, unsigned, unsigned))orig_bt)(rctx, rect_target(&rect_map_n[0], "BindTexture", target), tex);
 }
+/* Texture-image witness (env SWEETGL_U1W=1, cheetah 2026-11-27: the Control Center icon draws sample a rect mask on unit 1 where CA bound texture 0,
+ * and texture 0 never had an image (run 20261127T130123Z)): every TexImage2D / TexSubImage2D / CopyTexImage2D / CopyTexSubImage2D / TexStorage2D issued
+ * while unit 1 is active or while texture 0 is bound on the active unit (first 160 lines): target, sizes, the bound name, and the GL error right after
+ * (read and printed: the error is consumed, CA does not check it on these paths). Log only. */
+extern void _mesa_GetIntegerv(unsigned pname, int *v);
+static const void *ti_next[5];
+static unsigned ti_n;
+static int ti_watch(void *rctx, int *act, int *bound)
+{
+	if (!u1w || !sh_ctx_ok(rctx) || ti_n >= 160)
+		return 0;
+	_mesa_GetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, act);
+	_mesa_GetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, bound);
+	return *act == 0x84C1 || *bound == 0;
+}
+static void ti_log(const char *fn, unsigned target, int w, int h, int extra, int act, int bound)
+{
+	unsigned err = _mesa_GetError();
+	ti_n++;
+	fprintf(stderr, "sweetgl: U1W %s unit %d tgt 0x%x %dx%d arg 0x%x bound2d %d err 0x%x\n", fn, act - 0x84C0, target, w, h, (unsigned)extra, bound, err);
+}
+static void hook_teximage2d_u1w(void *rctx, unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt, unsigned type, const void *px)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))ti_next[0])(rctx, target, level, ifmt, w, h, border, fmt, type, px);
+	if (watch) ti_log("TexImage2D", target, w, h, (unsigned)ifmt, act, bound);
+}
+static void hook_texsubimage2d_u1w(void *rctx, unsigned target, int level, int xo, int yo, int w, int h, unsigned fmt, unsigned type, const void *px)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))ti_next[1])(rctx, target, level, xo, yo, w, h, fmt, type, px);
+	if (watch) ti_log("TexSubImage2D", target, w, h, fmt, act, bound);
+}
+static void hook_copyteximage2d_u1w(void *rctx, unsigned target, int level, unsigned ifmt, int x, int y, int w, int h, int border)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, unsigned, int, int, int, int, int))ti_next[2])(rctx, target, level, ifmt, x, y, w, h, border);
+	if (watch) ti_log("CopyTexImage2D", target, w, h, ifmt, act, bound);
+}
+static void hook_copytexsubimage2d_u1w(void *rctx, unsigned target, int level, int xo, int yo, int x, int y, int w, int h)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, int, int))ti_next[3])(rctx, target, level, xo, yo, x, y, w, h);
+	if (watch) ti_log("CopyTexSubImage2D", target, w, h, 0, act, bound);
+}
+static void hook_texstorage2d_u1w(void *rctx, unsigned target, int levels, unsigned ifmt, int w, int h)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, unsigned, int, int))ti_next[4])(rctx, target, levels, ifmt, w, h);
+	if (watch) ti_log("TexStorage2D", target, w, h, ifmt, act, bound);
+}
 static void hook_deletetextures_u1w(void *rctx, int n, void *names)
 {
 	if (u1w && names && n > 0) {
@@ -3722,6 +3773,13 @@ void sweet_gli_init(struct sweet_gli *t, void *rctx)
 		t->disp[GLI_SLOT_DRAWELEMENTS] = (const void *)hook_drawelements_rect;
 		orig_dre = t->disp[405]; orig_dai = t->disp[762]; orig_dei = t->disp[763];
 		if (u1w && t->disp[59]) { orig_dt = t->disp[59]; t->disp[59] = (const void *)hook_deletetextures_u1w; }
+		if (u1w) {   /* texture-image witness (cheetah 2026-11-27): slots of gli_slots.txt */
+			static const unsigned sl[5] = { 301 /* glTexImage2D */, 307 /* glTexSubImage2D */, 54 /* glCopyTexImage2D */, 56 /* glCopyTexSubImage2D */, 1031 /* glTexStorage2D */ };
+			static const void *const hk[5] = { (const void *)hook_teximage2d_u1w, (const void *)hook_texsubimage2d_u1w, (const void *)hook_copyteximage2d_u1w,
+			                                   (const void *)hook_copytexsubimage2d_u1w, (const void *)hook_texstorage2d_u1w };
+			for (int k = 0; k < 5; k++)
+				if (t->disp[sl[k]]) { ti_next[k] = t->disp[sl[k]]; t->disp[sl[k]] = hk[k]; }
+		}
 		if (u1w) {   /* the rect uniform witness costs a GL query + a lock per call: diagnostic sessions only (count2 fps drop, 2026-11-10) */
 			rw_next_u1i = t->disp[606]; rw_next_u1iv = t->disp[614]; rw_next_gul = t->disp[625];
 			if (rw_next_u1i) t->disp[606] = (const void *)hook_u1i_rw;
