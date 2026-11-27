@@ -862,7 +862,9 @@ static struct pipe_resource *pt_twin(uint32_t disp)
    return res;
 }
 
-/* gli_table.c flush hook, context current: if the draw target is a display surface, GPU-scale it into its twin. 1 = blitted. */
+static int pt_refresh(void);
+
+/* gli_table.c flush hook, context current: make twins for full-screen display surfaces and re-scale every twin. Returns the blit count. */
 int sweet_mesa_panel_twin(void);
 int sweet_mesa_panel_twin(void)
 {
@@ -887,6 +889,8 @@ int sweet_mesa_panel_twin(void)
          if (cache[i].res && cache[i].id == pt_pending && cache[i].fmt == FOURCC_B3A8)
             e = &cache[i];
    if (!e) {
+      if (pt_state == 1)
+         return pt_refresh();   /* the usual case once the twins exist: CA does not re-attach its display surfaces (run e4c) */
       if (diag < 12) { diag++; fprintf(stderr, "sweetgl: panel twin skip: draw fbo %u color0 type 0x%x, no display surface attached since the last flush (pending %u)\n",
                                        ctx->DrawBuffer->Name, (unsigned)att->Type, pt_pending); }
       return 0;
@@ -900,27 +904,48 @@ int sweet_mesa_panel_twin(void)
       }
       pt_state = 1;
    }
-   if (e->w != pt_lw || e->h != pt_lh)
-      return 0;   /* not full-screen: the kernel twin path is for full-screen layers only */
-   struct pipe_resource *dst = pt_twin(e->id);
-   if (!dst)
-      return 0;
-   struct pipe_blit_info bi;
-   memset(&bi, 0, sizeof(bi));
-   bi.src.resource = e->res;
-   bi.src.format = e->res->format;
-   bi.src.box.width = (int)e->w;
-   bi.src.box.height = (int)e->h;
-   bi.src.box.depth = 1;
-   bi.dst.resource = dst;
-   bi.dst.format = dst->format;
-   bi.dst.box.width = (int)pt_sw;
-   bi.dst.box.height = (int)pt_sh;
-   bi.dst.box.depth = 1;
-   bi.mask = PIPE_MASK_RGBA;
-   bi.filter = PIPE_TEX_FILTER_LINEAR;
-   ctx->pipe->blit(ctx->pipe, &bi);
-   return 1;
+   if (e->w == pt_lw && e->h == pt_lh)
+      (void)pt_twin(e->id);   /* a full-screen display surface gets its twin (created and registered once) */
+   return pt_refresh();
+}
+
+/*
+ * Re-scale every display surface that has a twin. Run e4c (20261127T101751Z): the twins were made at the first frame (the Apple logo) and
+ * CA never re-attached its display surfaces afterwards, so the twins were never refreshed and the panel showed the logo for good. At a
+ * glFlush CA's commands for the frame are recorded; both buffers are complete (the back one just drawn, the front one shown), so both are
+ * blitted: ~1-2 ms GPU each. Returns the number of blits.
+ */
+static int pt_refresh(void)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   int n = 0;
+   for (int j = 0; j < PT_MAX; j++) {
+      if (!pt[j].res)
+         continue;
+      struct cent *e = NULL;
+      for (int i = 0; i < CACHE_N; i++)
+         if (cache[i].res && cache[i].id == pt[j].disp && cache[i].fmt == FOURCC_B3A8)
+            e = &cache[i];
+      if (!e)
+         continue;   /* the display surface left the import cache: its twin waits (the kernel shows the stale twin only if CA swaps it) */
+      struct pipe_blit_info bi;
+      memset(&bi, 0, sizeof(bi));
+      bi.src.resource = e->res;
+      bi.src.format = e->res->format;
+      bi.src.box.width = (int)e->w;
+      bi.src.box.height = (int)e->h;
+      bi.src.box.depth = 1;
+      bi.dst.resource = pt[j].res;
+      bi.dst.format = pt[j].res->format;
+      bi.dst.box.width = (int)pt_sw;
+      bi.dst.box.height = (int)pt_sh;
+      bi.dst.box.depth = 1;
+      bi.mask = PIPE_MASK_RGBA;
+      bi.filter = PIPE_TEX_FILTER_LINEAR;
+      ctx->pipe->blit(ctx->pipe, &bi);
+      n++;
+   }
+   return n;
 }
 
 const char *sweet_gl_mesa_get_string(unsigned name)
