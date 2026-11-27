@@ -157,6 +157,7 @@ static int screen_up(void)
 #define FOURCC_RGHA 0x52476841u   /* 'RGhA': RGBA half float, 8 bytes/px (256x1 gradient LUTs, bpe 8) [obs gputest93] */
 #define FOURCC_LA08 0x4c413038u   /* 'LA08' [obs gputest71: 230x186 pitch 480 = 2 bytes/px + padding] */
 static unsigned gl_hint;
+static unsigned gl_hint_type;   /* the GL type of the texImageIOSurface that set gl_hint (GL_HALF_FLOAT 0x140B picks RGBA16F for a format-0 8 bytes/px surface) */
 
 static enum pipe_format surface_pipe_format(const struct sweet_gl_surface *s)
 {
@@ -181,12 +182,26 @@ static enum pipe_format surface_pipe_format(const struct sweet_gl_surface *s)
    } else if (s->format == 0) {
       switch (gl_hint) {
       case 0x80E1: pf = PIPE_FORMAT_B8G8R8A8_UNORM; bpp = 4; break;   /* GL_BGRA_EXT */
-      case 0x1908: pf = PIPE_FORMAT_R8G8B8A8_UNORM; bpp = 4; break;   /* GL_RGBA */
+      case 0x1908:   /* GL_RGBA; with GL_HALF_FLOAT on an 8 bytes/px surface: RGBA16F (cheetah 2026-11-27, the Safari page surface) */
+         if (gl_hint_type == 0x140B && s->bytes_per_row >= (uint64_t)s->w * 8) { pf = PIPE_FORMAT_R16G16B16A16_FLOAT; bpp = 8; }
+         else { pf = PIPE_FORMAT_R8G8B8A8_UNORM; bpp = 4; }
+         break;
       case 0x190A: pf = PIPE_FORMAT_L8A8_UNORM; bpp = 2; break;       /* GL_LUMINANCE_ALPHA */
       case 0x1909: pf = PIPE_FORMAT_L8_UNORM; bpp = 1; break;         /* GL_LUMINANCE */
       case 0x1906: pf = PIPE_FORMAT_A8_UNORM; bpp = 1; break;         /* GL_ALPHA */
       case 0x1903: pf = PIPE_FORMAT_R8_UNORM; bpp = 1; break;         /* GL_RED */
       default: break;
+      }
+      if (pf == PIPE_FORMAT_NONE && gl_hint == 0 && s->bytes_per_row >= (uint64_t)s->w * 8 && s->bytes_per_row <= (uint64_t)s->w * 8 + 127 &&
+          s->len >= (uint64_t)s->bytes_per_row * s->h) {
+         /* cheetah 2026-11-27 (w32, cycle-20261127T220758Z.log:20869-20870): with Safari a 1125x2436 format-0 render target with pitch 9008 = 8 bytes/px
+          * was rejected and the web page stayed black. 8 bytes/px is CA's 'RGhA' (RGBA half float, the extended-range layer format it also uses for its
+          * 256x1 LUTs, created with fmt 0x52476841 bpe 8 in the same log) [guess: the creator did not set IOSurfacePixelFormat] */
+         pf = PIPE_FORMAT_R16G16B16A16_FLOAT; bpp = 8;
+         {
+            static unsigned chosen8;
+            if (chosen8 < 8) { chosen8++; fprintf(stderr, "sweetgl: attach surface id %u fmt 0 %ux%u pitch %u -> R16G16B16A16_FLOAT (guess by 8 bytes/px)\n", s->id, s->w, s->h, s->bytes_per_row); }
+         }
       }
       if (pf == PIPE_FORMAT_NONE && gl_hint == 0 && s->bytes_per_row >= (uint64_t)s->w * 4 && s->bytes_per_row <= (uint64_t)s->w * 4 + 127 &&
           s->len >= (uint64_t)s->bytes_per_row * s->h) {   /* 4 bytes/px with at most alignment padding (review gli-attach-format0): a 1-2 byte format with a wide pitch is not guessed */
@@ -619,7 +634,7 @@ static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const s
    if (surf->format == 0 && !sgl_fmt0_was_attached(surf->id)) {  /* research 86 sections E/F/H, DRAFT-format0-batch: what the attach path makes of a format-0 surface (no GL format hint here); once per new surface id (review format0-a1a3 F1: CA re-attaches the same surfaces every frame) */
       char line[160];
       unsigned saved = gl_hint;
-      gl_hint = 0;
+      gl_hint = 0; gl_hint_type = 0;
       enum pipe_format pf = surface_pipe_format(surf);
       gl_hint = saved;
       if (sgl_fmt0_note_attach(surf->id)) {
@@ -651,7 +666,7 @@ static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const s
          if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0) {
             struct sweet_gl_surface cs = *surf;
             unsigned saved = gl_hint;
-            gl_hint = 0;
+            gl_hint = 0; gl_hint_type = 0;
             enum pipe_format pf = surface_pipe_format(&cs);
             gl_hint = saved;
             cs.cpu = IOSurfaceGetBaseAddress(s);
@@ -682,7 +697,7 @@ static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const s
       (void)sweet_gl_surface_cpu_written(surf->id);
    if (!r && surf->format == 0) {   /* ALL-ON T-28: ABGR8 CPU images (see abgr_after_attach) */
       unsigned saved = gl_hint;
-      gl_hint = 0;
+      gl_hint = 0; gl_hint_type = 0;
       enum pipe_format pf = surface_pipe_format(surf);
       gl_hint = saved;
       abgr_after_attach(tex, surf, pf);
@@ -726,6 +741,7 @@ static int be_tex_image_surface_inner(void *user, void *bctx, const struct sweet
       return -EINVAL;
    }
    gl_hint = format;
+   gl_hint_type = type;
    enum pipe_format upf = surface_pipe_format(surf);
    int r;
    if (surf->format == 0) {  /* research 86 sections E/F/H, DRAFT-format0-batch: sample-side pair of the fmt0 attach line, first 2 per surface id, 128 lines */
@@ -739,12 +755,12 @@ static int be_tex_image_surface_inner(void *user, void *bctx, const struct sweet
    }
    if (type != GL_UNSIGNED_BYTE && upf != PIPE_FORMAT_R16G16B16A16_FLOAT) {
       sweet_gap("surface", "texImageIOSurface half-float type on a non-RGhA surface refused");   /* a half-float type is only meaningful for 'RGhA' surfaces (review gli-surface-fourcc-a008 F1) */
-      gl_hint = 0;
+      gl_hint = 0; gl_hint_type = 0;
       return -EINVAL;
    }
    if (type == GL_UNSIGNED_BYTE && upf == PIPE_FORMAT_R16G16B16A16_FLOAT) {
       sweet_gap("surface", "texImageIOSurface byte type on an RGhA surface refused");
-      gl_hint = 0;
+      gl_hint = 0; gl_hint_type = 0;
       return -EINVAL;
    }
    if (upf != PIPE_FORMAT_NONE && needs_upload(surf, upf)) {
@@ -760,7 +776,7 @@ static int be_tex_image_surface_inner(void *user, void *bctx, const struct sweet
       if (r == 0 && sweet_gl_surface_cpu_written)
          (void)sweet_gl_surface_cpu_written(surf->id);
    }
-   gl_hint = 0;
+   gl_hint = 0; gl_hint_type = 0;
    return r;
 }
 
