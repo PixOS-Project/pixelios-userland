@@ -768,9 +768,11 @@ int sweet_mesa_draw_is_display(void)
 #define PT_MAX 4
 /* src: our own reference to the display surface's resource (run e4f: the import cache (32 entries, LRU) evicted the display surfaces once
  * CA had imported enough textures; the refresh looked them up there, found nothing and stopped after 57 blits: the panel froze) */
-static struct { uint32_t disp, sw, sh, idle; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit */
+static struct { uint32_t disp, sw, sh, idle; uint64_t wmark; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];   /* idle: flushes since its last blit */
 /* cheetah build only (tools/mesa-csf/pan_writer_probe.c): 1 = the context has an unsubmitted write to the BO behind res, 0 = none, -1 = unknown */
 extern int sweet_pan_bo_written(struct pipe_context *pipe, struct pipe_resource *res) __attribute__((weak));
+/* cheetah build only (sweet_drm_csf.c): GPU writes submitted to an imported surface so far */
+extern uint64_t sweet_drm_csf_surface_wmark(uint32_t id) __attribute__((weak));
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
 static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
 /* direct mode (SWEETGL_PANELTWIN=2, stage e5): the "twin" is the panel surface itself (kernel 0427 selector 120 out[8]; SweetMaliCSF maps it
@@ -985,6 +987,15 @@ static int pt_refresh(void)
        * frame's batch was submitted early.
        */
       int w = sweet_pan_bo_written ? sweet_pan_bo_written(ctx->pipe, pt[j].src) : -1;
+      if (sweet_drm_csf_surface_wmark) {   /* a write already submitted since the last blit counts too */
+         uint64_t m = sweet_drm_csf_surface_wmark(pt[j].disp);
+         if (w == 1)
+            pt[j].wmark = m + 1;   /* the unsubmitted batch will count once when this flush submits it: not a reason to blit again */
+         else if (m != pt[j].wmark) {
+            pt[j].wmark = m;
+            w = 1;
+         }
+      }
       if (pt_direct) {
          /* the panel shows whatever is blitted last: only the frame CA drew now, never an older buffer (no periodic refresh), one per flush */
          if (w != 1 || n > 0)

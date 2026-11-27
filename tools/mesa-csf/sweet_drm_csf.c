@@ -117,7 +117,7 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq; } bo[MAX_BO + 1];
+static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq, wmark; } bo[MAX_BO + 1];   /* wmark: GPU writes submitted (dma-buf IMPORT with WRITE) */
 /* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
  * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
@@ -621,6 +621,8 @@ static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
 		pthread_mutex_unlock(&lk);
 		return fail(EINVAL);
 	}
+	if (((struct dma_buf_import_sync_file *)arg)->flags & DMA_BUF_SYNC_WRITE)
+		bo[h].wmark++;	/* panel twins (eagl_mesa pt_refresh): a submitted GPU write to this surface */
 	if (!sf[i].signaled) {
 		/* one fence per BO: a pending fence of another group is waited for on the CPU before it is replaced (stays correct, rare) */
 		if (bo[h].fgrp && bo[h].fgrp != sf[i].grp) {
@@ -749,6 +751,18 @@ int sweet_drm_csf_idle_report(char *buf, size_t n)
 	}
 	pthread_mutex_unlock(&lk);
 	return 0;
+}
+
+/* number of GPU writes submitted to imported surface `id` so far (0 if not imported); for the panel twins (run e6: a frame whose batch was
+ * submitted before CA's glFlush was missed by the writer-table probe and the panel jumped back one frame) */
+uint64_t sweet_drm_csf_surface_wmark(uint32_t id)
+{
+	uint64_t m;
+
+	pthread_mutex_lock(&lk);
+	m = bo[surf_bo(id)].wmark;
+	pthread_mutex_unlock(&lk);
+	return m;
 }
 
 /* CPU clean+invalidate of an imported surface (selector 9): before the CPU reads what the GPU wrote, after it wrote what the GPU reads */
