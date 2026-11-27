@@ -114,6 +114,17 @@ static void hook_pixelstorei(void *rctx, unsigned pname, int param)
 		if (trace_lvl >= 2 && dbg_n < GLI_DBG_MAX) { dbg_n++; fprintf(stderr, "sweetgl: PixelStorei pname 0x%x param %d\n", pname, param); }
 		if (pname == GL_UNPACK_ALIGNMENT && param > 4) param = 4;
 	}
+	/* cheetah 2026-11-27 (striped Control Center glyphs): a pname ES 3 does not know (e.g. Apple's GL_UNPACK_ROW_BYTES_APPLE 0x0A05 [guess]) is
+	 * dropped by Mesa with GL_INVALID_ENUM, and an upload that relied on it reads the wrong row stride; the first 24 such calls are logged always */
+	switch (pname) {
+	case 0x0CF2: case 0x0CF3: case 0x0CF4: case 0x0CF5: case 0x806D: case 0x806E:   /* UNPACK_ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / ALIGNMENT / SKIP_IMAGES / IMAGE_HEIGHT */
+	case 0x0D02: case 0x0D03: case 0x0D04: case 0x0D05:                             /* PACK_ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / ALIGNMENT */
+		break;
+	default: {
+		static unsigned unk;
+		if (unk < 24) { unk++; fprintf(stderr, "sweetgl: PixelStorei UNKNOWN pname 0x%x param %d (not an ES 3 pixel-store parameter)\n", pname, param); }
+	}
+	}
 	((void (*)(void *, unsigned, int))orig_ps)(rctx, pname, param);
 }
 
