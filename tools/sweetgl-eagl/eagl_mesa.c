@@ -602,7 +602,7 @@ static struct gl_texture_object *lc_bound2d(void);
 static void lc_forget_obj(struct gl_texture_object *o);
 static unsigned lc_n;
 
-static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct sweet_gl_surface *surf, int inverted)
+static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const struct sweet_gl_surface *surf, int inverted)
 {
    (void)user; (void)bctx;
    if (!surf)
@@ -691,7 +691,7 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    return r;
 }
 
-static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_surface *surf, uint32_t target,
+static int be_tex_image_surface_inner(void *user, void *bctx, const struct sweet_gl_surface *surf, uint32_t target,
                                 uint32_t internalformat, uint32_t w, uint32_t h, uint32_t format, uint32_t type,
                                 uint32_t plane, int invert)
 {
@@ -918,6 +918,26 @@ static int be_flush(void *user, void *bctx)
    (void)user;
    st_finish(bctx);   /* st_flush + fence_finish(INFINITE) = glFinish [src st_cb_flush.c:71-83] */
    return 0;   /* the capture's frame end is the Gallium flush hook (fcap_impl.c h_flush) */
+}
+
+/* stall witness (gli_table.c SWEETGL_STALL): the IOSurface backend time per frame; weak, absent in the gli host tests */
+extern unsigned long long sweet_stall_now(void) __attribute__((weak));
+extern void sweet_stall_add(int k, unsigned long long t0) __attribute__((weak));
+#define SGL_STL_SURF 3   /* gli_table.c STL_SURF */
+static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct sweet_gl_surface *surf, int inverted)
+{
+   unsigned long long t0 = sweet_stall_now ? sweet_stall_now() : 0;
+   int r = be_attach_surface_inner(user, bctx, tex, surf, inverted);
+   if (t0 && sweet_stall_add) sweet_stall_add(SGL_STL_SURF, t0);
+   return r;
+}
+static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_surface *surf, uint32_t target, uint32_t internalformat, uint32_t w, uint32_t h,
+                                uint32_t format, uint32_t type, uint32_t plane, int invert)
+{
+   unsigned long long t0 = sweet_stall_now ? sweet_stall_now() : 0;
+   int r = be_tex_image_surface_inner(user, bctx, surf, target, internalformat, w, h, format, type, plane, invert);
+   if (t0 && sweet_stall_add) sweet_stall_add(SGL_STL_SURF, t0);
+   return r;
 }
 
 static const struct sweet_gl_backend be = {

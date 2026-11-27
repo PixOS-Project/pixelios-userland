@@ -191,6 +191,48 @@ static void hook_compressedtexsubimage2d(void *rctx, unsigned target, int level,
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, int, const void *))orig_ctsi)(rctx, target, level, x, y, w, h, fmt, size, data);
 }
 
+/*
+ * Stall witness (env SWEETGL_STALL=1, cheetah 2026-11-27, log-only; needs SWEETGL_FLUSHT=1 for the frame boundary): CA calls glFlush once per
+ * frame, so the time between two flush exits is one frame. Within it the time spent in draws, program links, glTexImage2D, the IOSurface
+ * attach/texImage backend (eagl_mesa.c via sweet_stall_add) and glFlush itself is summed; a frame longer than 80 ms prints one line
+ * `SWEETGL: STALL gap_ms ... other_ms` (other = outside these GL calls: CA's own CPU work, waits for clients, the IOMFB swap).
+ */
+enum { STL_DRAW, STL_LINK, STL_TEXIMG, STL_SURF, STL_FLUSH, STL_N };
+static int stl_on = -1;
+static unsigned long long stl_ns[STL_N], stl_last_exit;
+static unsigned stl_cnt[STL_N], stl_lines;
+static unsigned long long ft_now(void);
+static int stl_enabled(void)
+{
+	if (stl_on < 0) { const char *e = getenv("SWEETGL_STALL"); stl_on = e && e[0] == '1'; if (stl_on) fprintf(stderr, "SWEETGL: STALL witness on (frames > 80 ms)\n"); }
+	return stl_on;
+}
+unsigned long long sweet_stall_now(void);
+unsigned long long sweet_stall_now(void) { return stl_enabled() ? ft_now() : 0; }
+void sweet_stall_add(int k, unsigned long long t0);
+void sweet_stall_add(int k, unsigned long long t0)
+{
+	if (!stl_on || !t0 || k < 0 || k >= STL_N) return;
+	unsigned long long t1 = ft_now();
+	stl_ns[k] += t1 > t0 ? t1 - t0 : 0;
+	stl_cnt[k]++;
+}
+static void stl_frame(unsigned long long t1)
+{
+	if (stl_on != 1) return;
+	if (stl_last_exit && t1 > stl_last_exit && t1 - stl_last_exit > 80000000ull && stl_lines < 400) {
+		unsigned long long gap = t1 - stl_last_exit, sum = 0;
+		for (int k = 0; k < STL_N; k++) sum += stl_ns[k];
+		stl_lines++;
+		fprintf(stderr, "SWEETGL: STALL gap_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu\n",
+		    gap / 1000000, stl_ns[STL_FLUSH] / 1000000, stl_ns[STL_DRAW] / 1000000, stl_cnt[STL_DRAW], stl_ns[STL_LINK] / 1000000, stl_cnt[STL_LINK],
+		    stl_ns[STL_TEXIMG] / 1000000, stl_cnt[STL_TEXIMG], stl_ns[STL_SURF] / 1000000, stl_cnt[STL_SURF], gap > sum ? (gap - sum) / 1000000 : 0);
+	}
+	memset(stl_ns, 0, sizeof stl_ns);
+	memset(stl_cnt, 0, sizeof stl_cnt);
+	stl_last_exit = t1;
+}
+
 /* live copy (eagl_mesa.c, env SWEETGL_LIVECOPY): weak, absent in builds without eagl_mesa */
 extern void sweet_mesa_livecopy_predraw(void) __attribute__((weak));
 extern void sweet_mesa_livecopy_forget_bound(void) __attribute__((weak));
@@ -210,7 +252,9 @@ static void hook_teximage2d(void *rctx, unsigned target, int level, int ifmt, in
 	}
 	if (trace && up_n < GLI_UP_MAX && sweet_gli_ensure_current && sweet_gli_ensure_current(rctx) == 0) up_log("TexImage2D", w, h, fmt, type, px);
 	if (level == 0 && sweet_mesa_livecopy_forget_bound && sh_ctx_ok(rctx)) sweet_mesa_livecopy_forget_bound();   /* CA re-specifies the texture: no longer a live copy */
+	unsigned long long stl_t0 = sweet_stall_now();
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))orig_ti)(rctx, target, level, ifmt, w, h, border, fmt, type, px);
+	sweet_stall_add(STL_TEXIMG, stl_t0);
 }
 
 static void hook_texsubimage2d(void *rctx, unsigned target, int level, int x, int y, int w, int h, unsigned fmt, unsigned type, const void *px)
@@ -538,7 +582,9 @@ static const void *rect_next_lp, *orig_da, *orig_de;
 /* u1w: declared above hook_shadersource_rect (the shader dump needs it) */
 static void hook_linkprogram_rect(void *rctx, unsigned program)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	((void (*)(void *, unsigned))rect_next_lp)(rctx, program);
+	sweet_stall_add(STL_LINK, stl_t0);
 	if (sh_ctx_ok(rctx)) {
 		int st = 0, i, n = 0;
 		struct rprog r;
@@ -722,8 +768,10 @@ static void rect_pre_draw(void *rctx)
 
 static void hook_drawarrays_rect(void *rctx, unsigned mode, int first, int count)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, int))orig_da)(rctx, mode, first, count);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 /* sprint GPU 2026-11-10: CA also draws through glDrawRangeElements (405) and the instanced entry points (762/763); without the pre-draw there the
@@ -732,18 +780,24 @@ static void hook_drawarrays_rect(void *rctx, unsigned mode, int first, int count
 static const void *orig_dre, *orig_dai, *orig_dei;
 static void hook_drawrangeelements_rect(void *rctx, unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void *indices)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, unsigned, unsigned, int, unsigned, const void *))orig_dre)(rctx, mode, start, end, count, type, indices);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 static void hook_drawarraysinstanced_rect(void *rctx, unsigned mode, int first, int count, int inst)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, int, int))orig_dai)(rctx, mode, first, count, inst);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 static void hook_drawelementsinstanced_rect(void *rctx, unsigned mode, int count, unsigned type, const void *indices, int inst)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, unsigned, const void *, int))orig_dei)(rctx, mode, count, type, indices, inst);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 
@@ -950,9 +1004,11 @@ static void compute_selftest(void *rctx)
 
 static void hook_drawelements_rect(void *rctx, unsigned mode, int count, unsigned type, const void *indices)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	compute_selftest(rctx);
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, unsigned, const void *))orig_de)(rctx, mode, count, type, indices);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 /* G-11 step 2 (research 61): CoreAnimation binds its IOSurface-backed icon-mask texture as GL_TEXTURE_RECTANGLE_ARB (0x84F5), which Mesa's GLES2 context
@@ -3490,6 +3546,7 @@ static void hook_flush_ft(void *rctx)
 	((void (*)(void *))ft_next_fl)(rctx);
 	t1 = ft_now();
 	ft_record(0, t0, t1);
+	if (stl_enabled()) { stl_ns[STL_FLUSH] += t1 - t0; stl_cnt[STL_FLUSH]++; stl_frame(t1); }
 	if (sweet_lagph_flush_exit) sweet_lagph_flush_exit();
 }
 static void hook_finish_ft(void *rctx)
