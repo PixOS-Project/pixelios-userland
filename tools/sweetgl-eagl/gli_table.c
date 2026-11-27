@@ -197,7 +197,7 @@ static void hook_compressedtexsubimage2d(void *rctx, unsigned target, int level,
  * attach/texImage backend (eagl_mesa.c via sweet_stall_add) and glFlush itself is summed; a frame longer than 80 ms prints one line
  * `SWEETGL: STALL gap_ms ... other_ms` (other = outside these GL calls: CA's own CPU work, waits for clients, the IOMFB swap).
  */
-enum { STL_DRAW, STL_LINK, STL_TEXIMG, STL_SURF, STL_FLUSH, STL_N };
+enum { STL_DRAW, STL_LINK, STL_TEXIMG, STL_SURF, STL_FLUSH, STL_PRE, STL_N };   /* STL_PRE (rect_pre_draw incl. live-copy check) is inside STL_DRAW */
 static int stl_on = -1;
 static unsigned long long stl_ns[STL_N], stl_last_exit;
 static unsigned stl_cnt[STL_N];
@@ -223,25 +223,32 @@ static void stl_frame(unsigned long long t1)
 {
 	if (stl_on != 1) return;
 	unsigned long long gap = stl_last_exit && t1 > stl_last_exit ? t1 - stl_last_exit : 0, sum = 0;
-	for (int k = 0; k < STL_N; k++) sum += stl_ns[k];
+	for (int k = 0; k < STL_N; k++) if (k != STL_PRE) sum += stl_ns[k];
 	/* in an animation: the frame before came on time (< 34 ms) and this one took > 40 ms (cheetah f17: the user feels stutters on
 	 * home-screen page switches and app launches; idle gaps, where CA turned its vsync off, are not stutters and are not printed here) */
 	if (gap > 40000000ull && stl_prev_gap && stl_prev_gap < 34000000ull && stl_anim_lines < 600) {
 		stl_anim_lines++;
-		fprintf(stderr, "SWEETGL: STALL-ANIM t_ms %llu gap_ms %llu prev_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu\n",
+		fprintf(stderr, "SWEETGL: STALL-ANIM t_ms %llu gap_ms %llu prev_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu pre_ms %llu\n",
 		    t1 / 1000000, gap / 1000000, stl_prev_gap / 1000000, stl_ns[STL_FLUSH] / 1000000, stl_ns[STL_DRAW] / 1000000, stl_cnt[STL_DRAW],
 		    stl_ns[STL_LINK] / 1000000, stl_cnt[STL_LINK], stl_ns[STL_TEXIMG] / 1000000, stl_cnt[STL_TEXIMG], stl_ns[STL_SURF] / 1000000, stl_cnt[STL_SURF],
-		    gap > sum ? (gap - sum) / 1000000 : 0);
+		    gap > sum ? (gap - sum) / 1000000 : 0, stl_ns[STL_PRE] / 1000000);
 	}
 	/* every 2 s a summary of the animated frames: count, how many were late (> 20 ms), sum of lateness */
 	{
-		static unsigned long long win0, late_ms_sum;
-		static unsigned frames, late;
-		if (stl_prev_gap && stl_prev_gap < 34000000ull && gap) { frames++; if (gap > 20000000ull) { late++; late_ms_sum += gap / 1000000; } }
+		static unsigned long long win0, late_ms_sum, w_draw, w_pre, w_other, w_gl;
+		static unsigned frames, late, w_draws;
+		if (stl_prev_gap && stl_prev_gap < 34000000ull && gap) {
+			frames++;
+			if (gap > 20000000ull) { late++; late_ms_sum += gap / 1000000; }
+			/* per animated frame CPU split (f21): where a 25-35 ms frame goes, not only the stalls */
+			w_draw += stl_ns[STL_DRAW]; w_pre += stl_ns[STL_PRE]; w_draws += stl_cnt[STL_DRAW];
+			w_gl += sum; w_other += gap > sum ? gap - sum : 0;
+		}
 		if (!win0) win0 = t1;
 		if (t1 - win0 >= 2000000000ull) {
-			if (frames >= 10) fprintf(stderr, "SWEETGL: PACE t_ms %llu animated_frames %u late_gt20ms %u late_ms_sum %llu\n", t1 / 1000000, frames, late, late_ms_sum);
-			win0 = t1; frames = late = 0; late_ms_sum = 0;
+			if (frames >= 10) fprintf(stderr, "SWEETGL: PACE t_ms %llu animated_frames %u late_gt20ms %u late_ms_sum %llu avg_us gl %llu draw %llu pre %llu other %llu draws_per_frame %u\n",
+			    t1 / 1000000, frames, late, late_ms_sum, w_gl / 1000 / frames, w_draw / 1000 / frames, w_pre / 1000 / frames, w_other / 1000 / frames, w_draws / frames);
+			win0 = t1; frames = late = w_draws = 0; late_ms_sum = w_draw = w_pre = w_other = w_gl = 0;
 		}
 	}
 	memset(stl_ns, 0, sizeof stl_ns);
@@ -749,7 +756,14 @@ static void sweet_caller_chain(const char *tag, int a, int b)
 #endif
 }
 static void rect_draw_chain(int prog, int tex1) { sweet_caller_chain("U1W rect draw program/unit1-tex", prog, tex1); }
+static void rect_pre_draw_inner(void *rctx);
 static void rect_pre_draw(void *rctx)
+{
+	unsigned long long t0 = sweet_stall_now();
+	rect_pre_draw_inner(rctx);
+	sweet_stall_add(STL_PRE, t0);
+}
+static void rect_pre_draw_inner(void *rctx)
 {
 	int cur = 0, act = 0, i;
 	unsigned k;
