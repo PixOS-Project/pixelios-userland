@@ -32,6 +32,19 @@ O=$M/dylib; rm -rf "$O"; mkdir -p "$O"
 "${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" -o "$O/sweet_drm_csf.o" "$here/sweet_drm_csf.c"
 "${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" "${GINC[@]}" -o "$O/eagl_core.o" "$E/eagl_core.c"
 "${CC[@]}" -O2 -Wall -c "${MF[@]}" "${INC[@]}" "${GINC[@]}" -o "$O/eagl_mesa.o" "$E/eagl_mesa.c"
+# panfrost-internal probe for the panel twins (writer table by BO); the panfrost driver's own include dirs, as in compile_commands
+PF=$(python3 -c '
+import json, shlex, sys
+for c in json.load(open(sys.argv[1])):
+    if c["file"].endswith("gallium/drivers/panfrost/pan_job.c"):
+        a = shlex.split(c["command"]); out = []
+        for x in a:
+            if x.startswith(("-D", "-I")) or x.startswith("-std="):
+                out.append(x if not x.startswith("-I") or x[2:].startswith("/") else "-I" + sys.argv[2] + "/" + x[2:])
+        print(" ".join(shlex.quote(x) for x in out)); break
+' "$B/compile_commands.json" "$B")
+eval "PFA=($PF)"
+"${CC[@]}" -O2 -Wall -c "${PFA[@]}" "${INC[@]}" -I"$S/src/gallium/drivers/panfrost" -o "$O/pan_writer_probe.o" "$here/pan_writer_probe.c"
 # our own files: hidden visibility, only sweetgl_state is exported (dylib_main.m), as in CI
 PL=("${ICC[@]}" -O2 -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden -I"$E" -I"$here/../sweetgl-mali")
 "${PL[@]}" -c -o "$O/eagl_csf_compat.o" "$here/eagl_csf_compat.c"
