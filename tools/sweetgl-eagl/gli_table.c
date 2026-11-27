@@ -453,6 +453,19 @@ static int tex_size(unsigned tex, unsigned *w, unsigned *h)
 static const void *rect_next;   /* the ShaderSource entry that was installed before the rect hook (original or the diagnostic hook) */
 static int rect;                /* env SWEETGL_RECT: on by default, =0 disables */
 
+static int u1w;   /* env SWEETGL_U1W=1: rect/unit-1 witnesses (diagnostic sessions only) */
+/* U1W shader dump (cheetah 2026-11-27, Control Center icons striped): the first 6 shaders the rect rewrite changed, original and rewritten text, in
+ * 180-byte pieces (the /dev/null log tee takes 256 bytes per write). Log only. */
+static void rect_dump(unsigned shader, const char *tag, const char *txt, size_t n)
+{
+	char piece[181];
+	for (size_t o = 0, k = 0; o < n && k < 40; o += 180, k++) {
+		size_t m = n - o < 180 ? n - o : 180;
+		for (size_t i = 0; i < m; i++) piece[i] = (txt[o + i] == '\n' || txt[o + i] == '\r') ? '|' : txt[o + i];
+		piece[m] = 0;
+		fprintf(stderr, "sweetgl: U1W src %u %s %zu: %s\n", shader, tag, k, piece);
+	}
+}
 static void hook_shadersource_rect(void *rctx, unsigned shader, int count, const char *const *str, const int *length)
 {
 	typedef void (*ss_fn)(void *, unsigned, int, const char *const *, const int *);
@@ -470,7 +483,9 @@ static void hook_shadersource_rect(void *rctx, unsigned shader, int count, const
 			}
 			nl = sweet_rect_rewrite(cat, o, &rew);
 			if (rew && (nl != o || memcmp(rew, cat, o) != 0)) {
+				static unsigned dumped;
 				const char *one[1];
+				if (u1w && dumped < 6) { dumped++; rect_dump(shader, "orig", cat, o); rect_dump(shader, "rew", rew, nl); }
 				int len1 = (int)nl;
 				one[0] = rew;
 				((ss_fn)rect_next)(rctx, shader, 1, one, &len1);
@@ -501,7 +516,7 @@ static pthread_mutex_t rprog_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned nrprogs;
 static const void *rect_next_lp, *orig_da, *orig_de;
 
-static int u1w;   /* env SWEETGL_U1W=1: rect/unit-1 witnesses (diagnostic sessions only) */
+/* u1w: declared above hook_shadersource_rect (the shader dump needs it) */
 static void hook_linkprogram_rect(void *rctx, unsigned program)
 {
 	((void (*)(void *, unsigned))rect_next_lp)(rctx, program);
