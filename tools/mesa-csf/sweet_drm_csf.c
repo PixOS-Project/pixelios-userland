@@ -15,7 +15,10 @@
  *   syncobjs / timelines     -> userland objects; completion through 8 wait (group, seqno, timeout)
  *   TILER_HEAP_CREATE        -> userland: one BO bound above Mesa's user VA half (0x800000000000+), heap context (64 bytes, zero) +
  *                               initial chunks linked like panthor_heap.c:140-200 (next = prev_va | chunk_size >> 12). No growth (no OOM path yet).
- *   PRIME / sync files       -> ENOSYS (no IOSurface import yet)
+ *   PRIME import             -> 11 importSurface (stage d6, 2026-11-27): sweet_drm_csf_register_surface(fd, IOSurface id, size) marks a
+ *                               stand-in fd (a temp file whose lseek(SEEK_END) is the size Mesa reads, pan_kmod.c); drmPrimeFDToHandle on it
+ *                               imports the surface's memory as a BO of this client (one handle per surface id, like one GEM handle per dma-buf)
+ *   PRIME export             -> ENOSYS;  sync files -> userland emulation (below)
  * Build: tools/mesa-csf/build-test.sh. Not reviewed; userland only.
  */
 #include <dlfcn.h>
@@ -107,7 +110,9 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; } bo[MAX_BO + 1];
+static struct { uint64_t size; void *cpu; uint32_t surf; } bo[MAX_BO + 1];	/* surf: IOSurface id of an import (selector 11), else 0 */
+#define MAX_SFD	32
+static struct { int fd; uint32_t id; uint64_t size; } sfd[MAX_SFD];	/* registered stand-in fds; fd 0 = free (never a stand-in) */
 static struct { int used; uint32_t grp; uint64_t seq, pend_val, val; } so[MAX_SYNC + 1];	/* grp 0 = nothing pending */
 static struct { int used; uint64_t last_seq; } grp[MAX_GRP + 1];
 static struct { int used; uint32_t bo; uint64_t va, size; } heap[MAX_HEAP + 1];
@@ -497,7 +502,110 @@ int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
 	return fail(EINVAL);
 }
 int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p) { (void)fd; (void)h; (void)f; (void)p; return fail(ENOSYS); }
-int drmPrimeFDToHandle(int fd, int p, uint32_t *h) { (void)fd; (void)p; (void)h; return fail(ENOSYS); }
+
+/* ---- IOSurface import (selector 11) ---- */
+int sweet_drm_csf_register_surface(int fd, uint32_t id, uint64_t size)
+{
+	int slot = -1;
+
+	if (fd <= 0 || id == 0 || size == 0 || (uint64_t)lseek(fd, 0, SEEK_END) != size)
+		return -EINVAL;		/* lseek(SEEK_END) is the size Mesa will see */
+	pthread_mutex_lock(&lk);
+	for (int i = 0; i < MAX_SFD; i++) {
+		if (sfd[i].fd == fd) {
+			slot = i;	/* re-registration of the same fd (a pooled stand-in) */
+			break;
+		}
+		if (slot < 0 && sfd[i].fd == 0)
+			slot = i;
+	}
+	if (slot >= 0) {
+		sfd[slot].fd = fd;
+		sfd[slot].id = id;
+		sfd[slot].size = size;
+	}
+	pthread_mutex_unlock(&lk);
+	return slot >= 0 ? 0 : -ENOSPC;
+}
+
+void sweet_drm_csf_unregister_surface(int fd)
+{
+	pthread_mutex_lock(&lk);
+	for (int i = 0; i < MAX_SFD; i++)
+		if (sfd[i].fd == fd)
+			sfd[i].fd = 0;
+	pthread_mutex_unlock(&lk);
+}
+
+/* lk held: handle of the live import of surface `id`, or 0 */
+static uint32_t surf_bo(uint32_t id)
+{
+	for (uint32_t h = 1; id && h <= MAX_BO; h++)
+		if (bo[h].size && bo[h].surf == id)
+			return h;
+	return 0;
+}
+
+int drmPrimeFDToHandle(int fd, int p, uint32_t *h)
+{
+	uint64_t in, out[6];
+	uint32_t id = 0, nh;
+	uint64_t size = 0;
+	kern_return_t kr;
+
+	(void)fd;
+	if (!h)
+		return fail(EINVAL);
+	if (!conn && open_client() != 0)
+		return -1;
+	pthread_mutex_lock(&lk);
+	for (int i = 0; i < MAX_SFD; i++)
+		if (p > 0 && sfd[i].fd == p) {
+			id = sfd[i].id;
+			size = sfd[i].size;
+		}
+	if (!id) {
+		pthread_mutex_unlock(&lk);
+		dbg("sweet_drm_csf: PrimeFDToHandle: fd %d is not a registered surface\n", p);
+		return fail(EINVAL);
+	}
+	nh = surf_bo(id);
+	if (!nh) {
+		in = id;
+		kr = call(11, &in, 1, out, 6);
+		if (kr || out[0] == 0 || out[0] > MAX_BO) {
+			pthread_mutex_unlock(&lk);
+			dbg("sweet_drm_csf: importSurface %u -> %#x\n", id, kr);
+			return fail(kr ? kr_errno(kr) : ENOSPC);
+		}
+		nh = (uint32_t)out[0];
+		bo[nh].size = out[1];
+		bo[nh].cpu = NULL;
+		bo[nh].surf = id;
+		dbg("sweet_drm_csf: importSurface %u -> bo %u len %#llx bpr %llu %llux%llu fmt %#llx\n", id, nh, (unsigned long long)out[1],
+		    (unsigned long long)out[2], (unsigned long long)out[3], (unsigned long long)out[4], (unsigned long long)out[5]);
+	}
+	if (size > bo[nh].size) {
+		pthread_mutex_unlock(&lk);
+		return fail(EINVAL);	/* Mesa would size the buffer from lseek() beyond what the kernel mapped */
+	}
+	*h = nh;
+	pthread_mutex_unlock(&lk);
+	return 0;
+}
+
+/* CPU clean+invalidate of an imported surface (selector 9): before the CPU reads what the GPU wrote, after it wrote what the GPU reads */
+int sweet_drm_csf_surface_sync(uint32_t id)
+{
+	uint64_t in;
+	int r;
+
+	pthread_mutex_lock(&lk);
+	in = surf_bo(id);
+	r = in ? kr_errno(call(9, &in, 1, NULL, 0)) : ENOENT;
+	pthread_mutex_unlock(&lk);
+	return -r;
+}
 
 int drmGetCap(int fd, uint64_t cap, uint64_t *value)
 {
@@ -548,6 +656,7 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	}
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
+	bo[h].surf = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
