@@ -3584,6 +3584,23 @@ int sweet_rf_init(const char *e)
 	pthread_mutex_unlock(&rf_mu);
 	return armed;
 }
+/* ---- panel twins (cheetah stage e3, env SWEETGL_PANELTWIN=1): before CA's glFlush of a display target, eagl_mesa GPU-scales that surface into
+ * its panel-size twin (kernel patch 0427 copies the twin 1:1 instead of scaling with the CPU). Weak: the gli host tests do not link eagl_mesa. */
+extern int sweet_mesa_panel_twin(void) __attribute__((weak));
+static const void *pt_next_fl;
+static unsigned long long pt_n;
+static void hook_flush_pt(void *rctx)
+{
+	if (sweet_mesa_panel_twin && (!sweet_gli_ensure_current || sweet_gli_ensure_current(rctx) == 0))
+		pt_n += (unsigned long long)sweet_mesa_panel_twin();
+	((void (*)(void *))pt_next_fl)(rctx);
+}
+static void pt_install(struct sweet_gli *t)
+{
+	pt_next_fl = t->disp[GLI_SLOT_FLUSH];
+	t->disp[GLI_SLOT_FLUSH] = (const void *)hook_flush_pt;
+}
+
 static void rf_install(struct sweet_gli *t)
 {
 	rf_next_fl = sweet_gli_defaults[GLI_SLOT_FLUSH];   /* the generated entry (_mesa_Finish wrapper), whatever table this is */
@@ -3754,6 +3771,7 @@ void sweet_gli_init(struct sweet_gli *t, void *rctx)
 	t->disp[GLI_SLOT_FRAMEBUFFERTEXTURE2D] = (const void *)hook_framebuffertexture2d_abgr;
 	if (census_on) census_install(t);   /* research 90 L1/L2: after rect/shader/fbo/trace so its ShaderSource hook sees the original text; before HIST so HIST still counts every slot */
 	if (sweet_rf_init(getenv("SWEETGL_REALFLUSH"))) rf_install(t);   /* LOWCLK real-flush: before FLUSHT, so FLUSHT times whichever flush runs */
+	{ const char *e = getenv("SWEETGL_PANELTWIN"); if (e && e[0] == '1' && !e[1]) pt_install(t); }   /* cheetah e3: after real-flush (the blit precedes the flush), before FLUSHT (timed with it) */
 	if (sweet_ft_init(getenv("SWEETGL_FLUSHT"))) ft_install(t);   /* P-G0c: before HIST so HIST still counts every slot */
 	if (hist_on) hist_install(t);   /* outermost: wraps every slot as finally installed */
 }

@@ -4,6 +4,9 @@
  *
  * All callbacks run under the eagl_core mutex (eagl_core.h), so the singleton state below needs no lock of its own.
  */
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <IOSurface/IOSurfaceRef.h>   /* panel twins (IOSurfaceCreate); fcap_impl.c includes it again at the end */
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -749,6 +752,147 @@ int sweet_mesa_draw_is_display(void)
       if (cache[i].res == att->Texture->pt)
          return cache[i].fmt == FOURCC_B3A8;
    return 0;
+}
+
+/*
+ * Panel twins (cheetah stage e3, 2026-11-27; env SWEETGL_PANELTWIN=1, hook in gli_table.c): the kernel panel copy scaled CA's 1125x2436
+ * display surface to the 1440x3119 panel area with the CPU, 28-53 ms per present (run 20261127T092529Z), the frame-rate ceiling. Here,
+ * right before CA's glFlush of a display target, the GPU blits that surface (bilinear) into a twin IOSurface of exactly the scaled panel
+ * size; SweetFramebuffer (kernel patch 0427, selector 121) then copies the twin 1:1. Selector 120 tells the scaled size. The blit is a
+ * gallium blit (u_blitter saves and restores the pipe state), so CA's GL state is not touched. Any failure turns the twins off for good
+ * and the kernel keeps its scaling copy.
+ */
+#define PT_MAX 4
+static struct { uint32_t disp; IOSurfaceRef surf; struct pipe_resource *res; } pt[PT_MAX];
+static int pt_state;   /* 0 not set up, 1 on, -1 off */
+static uint32_t pt_conn, pt_sw, pt_sh;
+static int (*pt_call)(uint32_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
+
+static void pt_off(const char *why, int e)
+{
+   pt_state = -1;
+   fprintf(stderr, "sweetgl: panel twin OFF: %s (%d); the kernel keeps its CPU scaling copy\n", why, e);
+}
+
+static int pt_setup(void)
+{
+   void *k = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+   const void *(*matching)(const char *) = k ? (const void *(*)(const char *))dlsym(k, "IOServiceMatching") : NULL;
+   uint32_t (*get)(uint32_t, const void *) = k ? (uint32_t (*)(uint32_t, const void *))dlsym(k, "IOServiceGetMatchingService") : NULL;
+   int (*open_)(uint32_t, uint32_t, uint32_t, uint32_t *) = k ? (int (*)(uint32_t, uint32_t, uint32_t, uint32_t *))dlsym(k, "IOServiceOpen") : NULL;
+   uint64_t out[8] = { 0 };
+   uint32_t n = 8, svc;
+   int r;
+
+   *(void **)&pt_call = k ? dlsym(k, "IOConnectCallMethod") : NULL;
+   if (!matching || !get || !open_ || !pt_call)
+      return -ENOSYS;
+   svc = get(0, matching("AppleCLCD"));
+   if (!svc || open_(svc, mach_task_self(), 0, &pt_conn))
+      return -ENODEV;
+   r = pt_call(pt_conn, 120, NULL, 0, NULL, 0, out, &n, NULL, NULL);
+   if (r || n < 8 || out[4] == 0 || out[5] == 0)
+      return r ? -EIO : -ENOTSUP;   /* selector 120 missing (kernel without 0427) or the image is not scaled */
+   pt_sw = (uint32_t)out[4];
+   pt_sh = (uint32_t)out[5];
+   fprintf(stderr, "sweetgl: panel twin ON: panel %llux%llu, logical %llux%llu, twin %ux%u at %lld,%lld\n", (unsigned long long)out[0],
+           (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3], pt_sw, pt_sh, (long long)out[6], (long long)out[7]);
+   return 0;
+}
+
+/* lazily create (and register) the twin of display surface `disp`; NULL = none */
+static struct pipe_resource *pt_twin(uint32_t disp)
+{
+   int slot = -1;
+   for (int i = 0; i < PT_MAX; i++) {
+      if (pt[i].res && pt[i].disp == disp)
+         return pt[i].res;
+      if (!pt[i].res && slot < 0)
+         slot = i;
+   }
+   if (slot < 0)
+      return NULL;   /* CA uses two or three display surfaces; more is unexpected: those keep the CPU scaling copy */
+   int32_t w = (int32_t)pt_sw, h = (int32_t)pt_sh, bpe = 4, bpr = (int32_t)((pt_sw * 4 + 63) & ~63u), fmt = 0x42475241;   /* 'BGRA' */
+   CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+   const struct { CFStringRef k; int32_t *v; } kv[] = { { kIOSurfaceWidth, &w }, { kIOSurfaceHeight, &h }, { kIOSurfaceBytesPerElement, &bpe },
+                                                       { kIOSurfaceBytesPerRow, &bpr }, { kIOSurfacePixelFormat, &fmt } };
+   for (unsigned i = 0; i < sizeof(kv) / sizeof(kv[0]); i++) {
+      CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, kv[i].v);
+      CFDictionarySetValue(d, kv[i].k, n);
+      CFRelease(n);
+   }
+   IOSurfaceRef s = IOSurfaceCreate(d);
+   CFRelease(d);
+   if (!s) {
+      pt_off("IOSurfaceCreate", 0);
+      return NULL;
+   }
+   struct sweet_gl_surface ss = { .id = IOSurfaceGetID(s), .va = IOSurfaceGetID(s), .len = IOSurfaceGetAllocSize(s),
+                                  .bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRow(s), .w = pt_sw, .h = pt_sh, .format = FOURCC_BGRA, .cpu = NULL };
+   struct pipe_resource *res = import_resource(&ss);
+   if (!res) {
+      CFRelease(s);
+      pt_off("twin import", errno);
+      return NULL;
+   }
+   uint64_t in[2] = { disp, ss.id };
+   int r = pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+   if (r) {
+      pipe_resource_reference(&res, NULL);
+      CFRelease(s);
+      pt_off("selector 121", r);
+      return NULL;
+   }
+   pt[slot].disp = disp;
+   pt[slot].surf = s;
+   pt[slot].res = res;
+   fprintf(stderr, "sweetgl: panel twin: display surface %u -> twin %u (%ux%u bpr %u)\n", disp, ss.id, pt_sw, pt_sh, ss.bytes_per_row);
+   return res;
+}
+
+/* gli_table.c flush hook, context current: if the draw target is a display surface, GPU-scale it into its twin. 1 = blitted. */
+int sweet_mesa_panel_twin(void);
+int sweet_mesa_panel_twin(void)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (pt_state < 0 || !ctx || !ctx->DrawBuffer || !ctx->pipe)
+      return 0;
+   const struct gl_renderbuffer_attachment *att = &ctx->DrawBuffer->Attachment[BUFFER_COLOR0];
+   if (att->Type != 0x1702 /* GL_TEXTURE */ || !att->Texture || !att->Texture->pt)
+      return 0;
+   struct cent *e = NULL;
+   for (int i = 0; i < CACHE_N; i++)
+      if (cache[i].res && cache[i].res == att->Texture->pt && cache[i].fmt == FOURCC_B3A8)
+         e = &cache[i];
+   if (!e)
+      return 0;
+   if (pt_state == 0) {
+      int r = pt_setup();
+      if (r) {
+         pt_off("setup", r);
+         return 0;
+      }
+      pt_state = 1;
+   }
+   struct pipe_resource *dst = pt_twin(e->id);
+   if (!dst)
+      return 0;
+   struct pipe_blit_info bi;
+   memset(&bi, 0, sizeof(bi));
+   bi.src.resource = e->res;
+   bi.src.format = e->res->format;
+   bi.src.box.width = (int)e->w;
+   bi.src.box.height = (int)e->h;
+   bi.src.box.depth = 1;
+   bi.dst.resource = dst;
+   bi.dst.format = dst->format;
+   bi.dst.box.width = (int)pt_sw;
+   bi.dst.box.height = (int)pt_sh;
+   bi.dst.box.depth = 1;
+   bi.mask = PIPE_MASK_RGBA;
+   bi.filter = PIPE_TEX_FILTER_LINEAR;
+   ctx->pipe->blit(ctx->pipe, &bi);
+   return 1;
 }
 
 const char *sweet_gl_mesa_get_string(unsigned name)
