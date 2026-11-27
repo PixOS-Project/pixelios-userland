@@ -18,7 +18,13 @@
  *   PRIME import             -> 11 importSurface (stage d6, 2026-11-27): sweet_drm_csf_register_surface(fd, IOSurface id, size) marks a
  *                               stand-in fd (a temp file whose lseek(SEEK_END) is the size Mesa reads, pan_kmod.c); drmPrimeFDToHandle on it
  *                               imports the surface's memory as a BO of this client (one handle per surface id, like one GEM handle per dma-buf)
- *   PRIME export             -> ENOSYS;  sync files -> userland emulation (below)
+ *   PRIME export             -> a stand-in fd per call (pipe read end); DMA_BUF_IOCTL_EXPORT/IMPORT_SYNC_FILE on it read/set the BO's
+ *                               implicit fence. panthor_kmod does that dance on every submit and wait that touches an imported or exported
+ *                               BO (panthor_kmod.c bo_get_sync_point / bo_attach_sync_point); without it the batch was dropped (run d6
+ *                               20261127T073554Z: "drmPrimeHandleToFD() failed (err=78)", the surface was neither sampled nor written).
+ *                               GAP: a CPU sync_wait() on such a sync file returns at once (poll on a pipe at EOF); Mesa's bo_wait of a
+ *                               shared BO therefore does not wait. glFinish waits on the context fence instead, which is what the test uses.
+ *   sync files               -> userland emulation (below)
  * Build: tools/mesa-csf/build-test.sh. Not reviewed; userland only.
  */
 #include <dlfcn.h>
@@ -36,6 +42,7 @@
 #include "drm-uapi/drm.h"
 #include <stdarg.h>
 #include "drm-uapi/panthor_drm.h"
+#include "drm-uapi/dma-buf.h"
 #include "xf86drm.h"
 #include "darwin_drm.h"
 
@@ -110,7 +117,9 @@ static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static int dev_fd = -1;
 static struct sweet_csf_info info;
-static struct { uint64_t size; void *cpu; uint32_t surf; } bo[MAX_BO + 1];	/* surf: IOSurface id of an import (selector 11), else 0 */
+static struct { uint64_t size; void *cpu; uint32_t surf, fgrp; uint64_t fseq; } bo[MAX_BO + 1];
+/* surf: IOSurface id of an import (selector 11), else 0. fgrp/fseq: the BO's implicit fence (the dma-buf reservation of Linux), set by
+ * DMA_BUF_IOCTL_IMPORT_SYNC_FILE on a prime fd of it; fgrp 0 = none */
 #define MAX_SFD	32
 static struct { int fd; uint32_t id; uint64_t size; } sfd[MAX_SFD];	/* registered stand-in fds; fd 0 = free (never a stand-in) */
 static struct { int used; uint32_t grp; uint64_t seq, pend_val, val; } so[MAX_SYNC + 1];	/* grp 0 = nothing pending */
@@ -434,15 +443,12 @@ int drmSyncobjFDToHandle(int fd, int o, uint32_t *h) { (void)fd; (void)o; (void)
 static struct { int fd; ino_t ino; uint32_t grp; uint64_t seq; int signaled; } sf[MAX_SYNCFILE];
 static unsigned sf_next;
 
-int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
+/* a new stand-in fd: the read end of a pipe (its inode tells a reused fd number apart); *ino its inode. 0 or -1 + errno */
+static int standin_fd(int *out, ino_t *ino)
 {
 	int pfd[2];
 	struct stat st;
-	unsigned i;
 
-	(void)fd;
-	if (!h || h > MAX_SYNC || !s)
-		return fail(EINVAL);
 	if (pipe(pfd) != 0)
 		return -1;
 	close(pfd[1]);
@@ -450,58 +456,179 @@ int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
 		close(pfd[0]);
 		return -1;
 	}
+	*out = pfd[0];
+	*ino = st.st_ino;
+	return 0;
+}
+
+/* lk held: record a sync file for (grp, seq); grp 0 = signaled */
+static void sf_record(int fd, ino_t ino, uint32_t g, uint64_t seq)
+{
+	unsigned i = sf_next++ % MAX_SYNCFILE;
+
+	sf[i].fd = fd;
+	sf[i].ino = ino;
+	sf[i].grp = g;
+	sf[i].seq = seq;
+	sf[i].signaled = !g;
+}
+
+/* lk held: index of the sync file behind fd, or -1 */
+static int sf_find(int fd)
+{
+	struct stat st;
+
+	if (fd < 0 || fstat(fd, &st) != 0)
+		return -1;
+	for (int i = 0; i < MAX_SYNCFILE; i++)
+		if (sf[i].ino != 0 && sf[i].fd == fd && sf[i].ino == st.st_ino)
+			return i;
+	return -1;
+}
+
+int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s)
+{
+	int nfd;
+	ino_t ino;
+
+	(void)fd;
+	if (!h || h > MAX_SYNC || !s)
+		return fail(EINVAL);
+	if (standin_fd(&nfd, &ino) != 0)
+		return -1;
 	pthread_mutex_lock(&lk);
 	if (!so[h].used) {
 		pthread_mutex_unlock(&lk);
-		close(pfd[0]);
+		close(nfd);
 		return fail(EINVAL);
 	}
-	i = sf_next++ % MAX_SYNCFILE;
-	sf[i].fd = pfd[0];
-	sf[i].ino = st.st_ino;
-	sf[i].grp = so[h].grp;
-	sf[i].seq = so[h].seq;
-	sf[i].signaled = !so[h].grp;	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
-	trc("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu%s\n", h, pfd[0], sf[i].grp, (unsigned long long)sf[i].seq,
-	    sf[i].signaled ? " (signaled)" : "");
+	/* nothing pending: the fence is complete (a never-submitted context counts as idle) */
+	sf_record(nfd, ino, so[h].grp, so[h].seq);
+	trc("sweet_drm_csf: export so %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, so[h].grp, (unsigned long long)so[h].seq);
 	pthread_mutex_unlock(&lk);
-	*s = pfd[0];
+	*s = nfd;
 	return 0;
 }
 
 int drmSyncobjImportSyncFile(int fd, uint32_t h, int s)
 {
-	struct stat st;
+	int i;
 
 	(void)fd;
-	if (!h || h > MAX_SYNC || fstat(s, &st) != 0)
+	if (!h || h > MAX_SYNC)
 		return fail(EINVAL);
 	pthread_mutex_lock(&lk);
-	for (unsigned i = 0; i < MAX_SYNCFILE; i++) {
-		if (sf[i].ino == 0 || sf[i].fd != s || sf[i].ino != st.st_ino)
-			continue;
-		if (!so[h].used) {
-			pthread_mutex_unlock(&lk);
-			return fail(EINVAL);
-		}
-		/* binary semantics, as a dma-fence import into a syncobj: point 1 once the snapshot's job is done */
-		if (sf[i].signaled) {
-			so[h].val = so[h].val ? so[h].val : 1;
-			so[h].grp = 0;
-		} else {
-			so[h].grp = sf[i].grp;
-			so[h].seq = sf[i].seq;
-			so[h].pend_val = 1;
-		}
-		trc("sweet_drm_csf: import syncfile fd %d -> so %u grp %u seq %llu\n", s, h, so[h].grp, (unsigned long long)so[h].seq);
+	i = sf_find(s);
+	if (i < 0 || !so[h].used) {
+		pthread_mutex_unlock(&lk);
+		dbg("sweet_drm_csf: import syncfile fd %d: %s\n", s, i < 0 ? "not one of ours" : "bad syncobj");
+		return fail(EINVAL);
+	}
+	/* binary semantics, as a dma-fence import into a syncobj: point 1 once the snapshot's job is done */
+	if (sf[i].signaled) {
+		so[h].val = so[h].val ? so[h].val : 1;
+		so[h].grp = 0;
+	} else {
+		so[h].grp = sf[i].grp;
+		so[h].seq = sf[i].seq;
+		so[h].pend_val = 1;
+	}
+	trc("sweet_drm_csf: import syncfile fd %d -> so %u grp %u seq %llu\n", s, h, so[h].grp, (unsigned long long)so[h].seq);
+	pthread_mutex_unlock(&lk);
+	return 0;
+}
+
+/* ---- prime export: stand-in dma-buf fds with an implicit fence per BO ---- */
+#define MAX_PRIME	64
+static struct { int fd; ino_t ino; uint32_t h; } pf[MAX_PRIME];
+static unsigned pf_next;
+
+int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p)
+{
+	int nfd;
+	ino_t ino;
+	unsigned i;
+
+	(void)fd;
+	(void)f;
+	if (!p || h == 0 || h > MAX_BO)
+		return fail(EINVAL);
+	if (standin_fd(&nfd, &ino) != 0)
+		return -1;
+	pthread_mutex_lock(&lk);
+	if (!bo[h].size) {
+		pthread_mutex_unlock(&lk);
+		close(nfd);
+		return fail(ENOENT);
+	}
+	i = pf_next++ % MAX_PRIME;
+	pf[i].fd = nfd;
+	pf[i].ino = ino;
+	pf[i].h = h;
+	pthread_mutex_unlock(&lk);
+	*p = nfd;
+	return 0;
+}
+
+/* lk held: BO handle behind a stand-in dma-buf fd, or 0 */
+static uint32_t pf_bo(int fd)
+{
+	struct stat st;
+
+	if (fd < 0 || fstat(fd, &st) != 0)
+		return 0;
+	for (int i = 0; i < MAX_PRIME; i++)
+		if (pf[i].ino != 0 && pf[i].fd == fd && pf[i].ino == st.st_ino)
+			return bo[pf[i].h].size ? pf[i].h : 0;
+	return 0;
+}
+
+/* DMA_BUF_IOCTL_EXPORT_SYNC_FILE / IMPORT_SYNC_FILE on a stand-in dma-buf fd */
+static int dmabuf_ioctl(int fd, unsigned long request, void *arg)
+{
+	uint32_t h;
+	int nfd, i;
+	ino_t ino;
+
+	if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE && standin_fd(&nfd, &ino) != 0)
+		return -1;
+	pthread_mutex_lock(&lk);
+	h = pf_bo(fd);
+	if (!h) {
+		pthread_mutex_unlock(&lk);
+		if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
+			close(nfd);
+		dbg("sweet_drm_csf: dma-buf ioctl %#lx on fd %d: not a prime fd of ours\n", request, fd);
+		return fail(EBADF);
+	}
+	if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+		sf_record(nfd, ino, bo[h].fgrp, bo[h].fseq);
+		((struct dma_buf_export_sync_file *)arg)->fd = nfd;
+		trc("sweet_drm_csf: dma-buf export bo %u -> syncfile fd %d grp %u seq %llu\n", h, nfd, bo[h].fgrp, (unsigned long long)bo[h].fseq);
 		pthread_mutex_unlock(&lk);
 		return 0;
 	}
+	i = sf_find(((struct dma_buf_import_sync_file *)arg)->fd);
+	if (i < 0) {
+		pthread_mutex_unlock(&lk);
+		return fail(EINVAL);
+	}
+	if (!sf[i].signaled) {
+		/* one fence per BO: a pending fence of another group is waited for on the CPU before it is replaced (stays correct, rare) */
+		if (bo[h].fgrp && bo[h].fgrp != sf[i].grp) {
+			uint64_t in[3] = { bo[h].fgrp, bo[h].fseq, 10000000 };
+
+			(void)call(8, in, 3, NULL, 0);
+		}
+		if (bo[h].fgrp != sf[i].grp || sf[i].seq > bo[h].fseq) {
+			bo[h].fgrp = sf[i].grp;
+			bo[h].fseq = sf[i].seq;
+		}
+	}
+	trc("sweet_drm_csf: dma-buf import syncfile -> bo %u grp %u seq %llu\n", h, bo[h].fgrp, (unsigned long long)bo[h].fseq);
 	pthread_mutex_unlock(&lk);
-	dbg("sweet_drm_csf: import syncfile fd %d: not one of ours\n", s);
-	return fail(EINVAL);
+	return 0;
 }
-int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p) { (void)fd; (void)h; (void)f; (void)p; return fail(ENOSYS); }
 
 /* ---- IOSurface import (selector 11) ---- */
 int sweet_drm_csf_register_surface(int fd, uint32_t id, uint64_t size)
@@ -657,6 +784,7 @@ int drmCloseBufferHandle(int fd, uint32_t h)
 	int r = kr_errno(call(2, &in, 1, NULL, 0));
 	bo[h].size = 0;
 	bo[h].surf = 0;
+	bo[h].fgrp = 0;
 	pthread_mutex_unlock(&lk);
 	return r ? fail(r) : 0;
 }
@@ -931,7 +1059,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 		trc("sweet_drm_csf: ioctl %u nr %#lx\n", trace_n, request & 0xFFul);
 	int r = 0;
 
-	(void)fd;
+	if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE || request == DMA_BUF_IOCTL_IMPORT_SYNC_FILE)
+		return dmabuf_ioctl(fd, request, arg);
 	if (!conn && open_client() != 0)
 		return -1;
 	pthread_mutex_lock(&lk);
