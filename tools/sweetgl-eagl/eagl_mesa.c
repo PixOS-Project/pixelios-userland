@@ -773,6 +773,12 @@ static struct { uint32_t disp, sw, sh, idle; IOSurfaceRef surf; struct pipe_reso
 extern int sweet_pan_bo_written(struct pipe_context *pipe, struct pipe_resource *res) __attribute__((weak));
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
 static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
+/* direct mode (SWEETGL_PANELTWIN=2, stage e5): the "twin" is the panel surface itself (kernel 0427 selector 120 out[8]; SweetMaliCSF maps it
+ * without cache operations): the GPU scales CA's frame straight into the panel memory and the kernel copies nothing */
+static int pt_direct;
+static uint32_t pt_panel_id;
+static int32_t pt_panx, pt_pany;
+static struct pipe_resource *pt_panel;
 static int (*pt_call)(uint32_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 
 static void pt_off(const char *why, int e)
@@ -797,13 +803,37 @@ static int pt_setup(void)
    svc = get(0, matching("AppleCLCD"));
    if (!svc || open_(svc, mach_task_self(), 0, &pt_conn))
       return -ENODEV;
-   r = pt_call(pt_conn, 120, NULL, 0, NULL, 0, out, &n, NULL, NULL);
+   uint64_t out9[9] = { 0 };
+   n = 9;
+   r = pt_call(pt_conn, 120, NULL, 0, NULL, 0, out9, &n, NULL, NULL);
+   memcpy(out, out9, sizeof(out));
    if (r || n < 8 || out[4] == 0 || out[5] == 0)
       return r ? -EIO : -ENOTSUP;   /* selector 120 missing (kernel without 0427) or the image is not scaled */
    pt_sw = (uint32_t)out[4];
    pt_sh = (uint32_t)out[5];
    pt_lw = (uint32_t)out[2];
    pt_lh = (uint32_t)out[3];
+   pt_panx = (int32_t)out[6];
+   pt_pany = (int32_t)out[7];
+   {
+      const char *e = getenv("SWEETGL_PANELTWIN");
+      if (e && e[0] == '2' && n >= 9 && out9[8] != 0) {
+         IOSurfaceRef ps = IOSurfaceLookup((uint32_t)out9[8]);
+         if (ps) {
+            struct sweet_gl_surface ss = { .id = IOSurfaceGetID(ps), .va = IOSurfaceGetID(ps), .len = IOSurfaceGetAllocSize(ps),
+                                           .bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRow(ps), .w = (uint32_t)IOSurfaceGetWidth(ps),
+                                           .h = (uint32_t)IOSurfaceGetHeight(ps), .format = FOURCC_BGRA, .cpu = NULL };
+            pt_panel = import_resource(&ss);
+            fprintf(stderr, "sweetgl: panel twin DIRECT %s: panel surface %u %ux%u bpr %u len %llu\n", pt_panel ? "ON" : "import FAILED (twins stay)",
+                    ss.id, ss.w, ss.h, ss.bytes_per_row, (unsigned long long)ss.len);
+            CFRelease(ps);
+            if (pt_panel) {
+               pt_direct = 1;
+               pt_panel_id = ss.id;
+            }
+         }
+      }
+   }
    fprintf(stderr, "sweetgl: panel twin ON: panel %llux%llu, logical %llux%llu, twin %ux%u at %lld,%lld\n", (unsigned long long)out[0],
            (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3], pt_sw, pt_sh, (long long)out[6], (long long)out[7]);
    return 0;
@@ -826,9 +856,26 @@ static struct pipe_resource *pt_twin(const struct cent *de)
       (void)pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
       pipe_resource_reference(&pt[slot].res, NULL);
       pipe_resource_reference(&pt[slot].src, NULL);
-      CFRelease(pt[slot].surf);
+      if (pt[slot].surf)
+         CFRelease(pt[slot].surf);
       fprintf(stderr, "sweetgl: panel twin: dropped the pair of display surface %u\n", pt[slot].disp);
       memset(&pt[slot], 0, sizeof(pt[slot]));
+   }
+   if (pt_direct) {
+      uint64_t in[2] = { disp, pt_panel_id };
+      int r = pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+      if (r) {
+         pt_off("selector 121 (direct)", r);
+         return NULL;
+      }
+      pt[slot].disp = disp;
+      pt[slot].surf = NULL;
+      pipe_resource_reference(&pt[slot].res, pt_panel);
+      pt[slot].sw = de->w;
+      pt[slot].sh = de->h;
+      pipe_resource_reference(&pt[slot].src, de->res);
+      fprintf(stderr, "sweetgl: panel twin: display surface %u -> panel %u (direct)\n", disp, pt_panel_id);
+      return pt[slot].res;
    }
    int32_t w = (int32_t)pt_sw, h = (int32_t)pt_sh, bpe = 4, bpr = (int32_t)((pt_sw * 4 + 63) & ~63u), fmt = 0x42475241;   /* 'BGRA' */
    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -938,8 +985,13 @@ static int pt_refresh(void)
        * frame's batch was submitted early.
        */
       int w = sweet_pan_bo_written ? sweet_pan_bo_written(ctx->pipe, pt[j].src) : -1;
-      if (w == 0 && ++pt[j].idle < 3)
+      if (pt_direct) {
+         /* the panel shows whatever is blitted last: only the frame CA drew now, never an older buffer (no periodic refresh), one per flush */
+         if (w != 1 || n > 0)
+            continue;
+      } else if (w == 0 && ++pt[j].idle < 3) {
          continue;
+      }
       pt[j].idle = 0;
       struct pipe_blit_info bi;
       memset(&bi, 0, sizeof(bi));
@@ -950,6 +1002,8 @@ static int pt_refresh(void)
       bi.src.box.depth = 1;
       bi.dst.resource = pt[j].res;
       bi.dst.format = pt[j].res->format;
+      bi.dst.box.x = pt_direct ? pt_panx : 0;
+      bi.dst.box.y = pt_direct ? pt_pany : 0;
       bi.dst.box.width = (int)pt_sw;
       bi.dst.box.height = (int)pt_sh;
       bi.dst.box.depth = 1;
@@ -967,8 +1021,8 @@ static int pt_refresh(void)
    blits += (unsigned long)n;
    if (++calls % 50 == 0) {
       for (int j = 0; j < PT_MAX; j++) {
-         if (!pt[j].res)
-            continue;
+         if (!pt[j].res || !pt[j].surf)
+            continue;   /* direct mode: the panel is checked by the kernel (kern.sweetpanel), not here */
          uint32_t tp = 0, dp = 0;
          if (sweet_gl_surface_cpu_written)
             (void)sweet_gl_surface_cpu_written(IOSurfaceGetID(pt[j].surf));

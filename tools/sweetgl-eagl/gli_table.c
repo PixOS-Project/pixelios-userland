@@ -3771,7 +3771,7 @@ void sweet_gli_init(struct sweet_gli *t, void *rctx)
 	t->disp[GLI_SLOT_FRAMEBUFFERTEXTURE2D] = (const void *)hook_framebuffertexture2d_abgr;
 	if (census_on) census_install(t);   /* research 90 L1/L2: after rect/shader/fbo/trace so its ShaderSource hook sees the original text; before HIST so HIST still counts every slot */
 	if (sweet_rf_init(getenv("SWEETGL_REALFLUSH"))) rf_install(t);   /* LOWCLK real-flush: before FLUSHT, so FLUSHT times whichever flush runs */
-	{ const char *e = getenv("SWEETGL_PANELTWIN"); if (e && e[0] == '1' && !e[1]) pt_install(t); }   /* cheetah e3: after real-flush (the blit precedes the flush), before FLUSHT (timed with it) */
+	{ const char *e = getenv("SWEETGL_PANELTWIN"); if (e && (e[0] == '1' || e[0] == '2') && !e[1]) pt_install(t); }   /* cheetah e3: after real-flush (the blit precedes the flush), before FLUSHT (timed with it) */
 	if (sweet_ft_init(getenv("SWEETGL_FLUSHT"))) ft_install(t);   /* P-G0c: before HIST so HIST still counts every slot */
 	if (hist_on) hist_install(t);   /* outermost: wraps every slot as finally installed */
 }
