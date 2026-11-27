@@ -369,7 +369,11 @@ CHEETAH_DROPPED_JOBS = {'com.apple.bluetoothd'}
 
 
 def dropped_jobs():
-    return DROPPED_JOBS | (CHEETAH_DROPPED_JOBS if os.environ.get('PIXOS_BOARD') == 'cheetah' else set())
+    # PIXOS_CHEETAH_BT=1 (2026-11-28): the gs201 BT port runs (kernel patches 0435/0437, boot-args sweetbt=1 sweetbtpatchram=1), and without
+    # bluetoothd mediaserverd floods launchd with lookups of com.apple.BTAudioHALPlugin.xpc (~1.2 cores idle load, kernel SESSION-2026-11-26.md):
+    # keep bluetoothd on cheetah then. Boot such a root only with sweetbt=1, else bluetoothd dies and relaunches (2026-11-08).
+    cheetah_bt = os.environ.get('PIXOS_CHEETAH_BT') == '1'
+    return DROPPED_JOBS | (CHEETAH_DROPPED_JOBS if os.environ.get('PIXOS_BOARD') == 'cheetah' and not cheetah_bt else set())
 
 
 def tweak_launchd(fs):
