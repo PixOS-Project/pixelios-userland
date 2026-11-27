@@ -721,6 +721,28 @@ int drmPrimeFDToHandle(int fd, int p, uint32_t *h)
 	return 0;
 }
 
+/* diagnostics (run d7): for every live group, is its last submitted job done right now? "g1 seq 41 done, ..." into buf */
+int sweet_drm_csf_idle_report(char *buf, size_t n)
+{
+	size_t o = 0;
+
+	if (n)
+		buf[0] = 0;
+	pthread_mutex_lock(&lk);
+	for (uint32_t g = 1; g <= MAX_GRP && o + 40 < n; g++) {
+		uint64_t in[3] = { g, grp[g].last_seq, 0 };
+		kern_return_t kr;
+
+		if (!grp[g].used || !grp[g].last_seq)
+			continue;
+		kr = call(8, in, 3, NULL, 0);
+		o += (size_t)snprintf(buf + o, n - o, "%sg%u seq %llu %s", o ? ", " : "", g, (unsigned long long)grp[g].last_seq,
+		    kr == 0 ? "done" : "PENDING");
+	}
+	pthread_mutex_unlock(&lk);
+	return 0;
+}
+
 /* CPU clean+invalidate of an imported surface (selector 9): before the CPU reads what the GPU wrote, after it wrote what the GPU reads */
 int sweet_drm_csf_surface_sync(uint32_t id)
 {
