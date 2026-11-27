@@ -52,6 +52,14 @@ int sweet_gl_kernel_import(uint32_t surface_id, uint64_t *va)
 	return 0;
 }
 
+/* eagl_mesa.c's weak hook after a texImageIOSurface import: CA drew the surface with the CPU (cached mapping), the CSF GPU reads DRAM
+ * non-coherently (gs201's DT has no dma-coherent on the GPU, research 2026-11-27): clean+invalidate it (SweetMaliCSF selector 9). */
+int sweet_drm_csf_surface_sync(uint32_t id);
+int sweet_gl_surface_cpu_written(uint32_t id)
+{
+	return sweet_drm_csf_surface_sync(id);
+}
+
 /* gli_table.c's glFlush/glFinish exit hook (weak there) feeds the gs101 lag-phase witness of sweet_drm_mali.c; nothing to record on CSF. */
 void sweet_lagph_flush_exit(void)
 {

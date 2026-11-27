@@ -161,6 +161,10 @@ static enum pipe_format surface_pipe_format(const struct sweet_gl_surface *s)
       pf = PIPE_FORMAT_B10G10R10A2_UNORM; bpp = 4;
    } else if (s->format == FOURCC_BGRA || s->format == GL_BGRA_EXT || s->format == FOURCC_B3A8) {
       pf = PIPE_FORMAT_B8G8R8A8_UNORM; bpp = 4;
+   } else if (s->format == SGL_FMT_PLANE_R8) {
+      pf = PIPE_FORMAT_R8_UNORM; bpp = 1;
+   } else if (s->format == SGL_FMT_PLANE_RG8) {
+      pf = PIPE_FORMAT_R8G8_UNORM; bpp = 2;
    } else if (s->format == FOURCC_A008) {
       pf = PIPE_FORMAT_A8_UNORM; bpp = 1;
    } else if (s->format == FOURCC_L008) {
@@ -200,7 +204,7 @@ static unsigned pipe_bpp(enum pipe_format pf)
 {
    switch (pf) {
    case PIPE_FORMAT_B8G8R8A8_UNORM: case PIPE_FORMAT_R8G8B8A8_UNORM: case PIPE_FORMAT_B10G10R10A2_UNORM: return 4;
-   case PIPE_FORMAT_L8A8_UNORM: return 2;
+   case PIPE_FORMAT_L8A8_UNORM: case PIPE_FORMAT_R8G8_UNORM: return 2;
    case PIPE_FORMAT_R16G16B16A16_FLOAT: return 8;
    default: return 1;
    }
@@ -212,7 +216,8 @@ static unsigned pipe_bpp(enum pipe_format pf)
 static int needs_upload(const struct sweet_gl_surface *s, enum pipe_format pf)
 {
    if (!s->cpu) return 0;
-   return pf == PIPE_FORMAT_L8A8_UNORM || pf == PIPE_FORMAT_L8_UNORM || pf == PIPE_FORMAT_A8_UNORM || pf == PIPE_FORMAT_R8_UNORM || pf == PIPE_FORMAT_R16G16B16A16_FLOAT ||
+   return pf == PIPE_FORMAT_L8A8_UNORM || pf == PIPE_FORMAT_L8_UNORM || pf == PIPE_FORMAT_A8_UNORM || pf == PIPE_FORMAT_R8_UNORM || pf == PIPE_FORMAT_R8G8_UNORM ||
+          pf == PIPE_FORMAT_R16G16B16A16_FLOAT ||
           (s->bytes_per_row % 64) != 0;
 }
 
@@ -227,6 +232,7 @@ static int upload_surface(const struct sweet_gl_surface *s, enum pipe_format pf)
    case PIPE_FORMAT_L8_UNORM: ifmt = fmt = 0x1909; break;        /* GL_LUMINANCE */
    case PIPE_FORMAT_A8_UNORM: ifmt = fmt = 0x1906; break;        /* GL_ALPHA */
    case PIPE_FORMAT_R8_UNORM: ifmt = 0x8229; fmt = 0x1903; break;   /* GL_R8, GL_RED */
+   case PIPE_FORMAT_R8G8_UNORM: ifmt = 0x822B; fmt = 0x8227; break;   /* GL_RG8, GL_RG (a '420f' CbCr plane) */
    case PIPE_FORMAT_R16G16B16A16_FLOAT: ifmt = 0x881A; fmt = 0x1908; gltype = 0x140B; break;   /* GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT */
    default: ifmt = 0x8058; fmt = 0x1908; break;                  /* GL_RGBA8, GL_RGBA */
    }
@@ -586,6 +592,8 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    return r;
 }
 
+extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
+
 static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_surface *surf, uint32_t target,
                                 uint32_t internalformat, uint32_t w, uint32_t h, uint32_t format, uint32_t type,
                                 uint32_t plane, int invert)
@@ -649,6 +657,10 @@ static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_su
       sweet_drm_mali_release_surface(surf->id);   /* the ObjC layer imported it (selector 5), the copy path never hands it to Mesa: boClose (review F1) */
    } else {
       r = bind_to_current_texture(surf);
+      /* CSF (cheetah): the GPU is not coherent with the CPU caches and CA re-specifies a sampled surface after drawing it with the CPU, so
+       * the CPU's dirty lines are cleaned to DRAM here (weak hook; absent in the gs101 build, which keeps its behaviour) */
+      if (r == 0 && sweet_gl_surface_cpu_written)
+         (void)sweet_gl_surface_cpu_written(surf->id);
    }
    gl_hint = 0;
    return r;
