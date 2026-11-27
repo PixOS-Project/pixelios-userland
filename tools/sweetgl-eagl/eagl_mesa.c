@@ -945,6 +945,40 @@ static int pt_refresh(void)
       ctx->pipe->blit(ctx->pipe, &bi);
       n++;
    }
+   /*
+    * Run e4d (20261127T102734Z): after unlock the panel alternated between two old frames although CA's display surfaces kept changing
+    * (kernel content hashes). Every 50th call: the centre pixel of each twin and of its display surface, read by the CPU after a cache
+    * clean+invalidate (the previous call's glFinish has completed those blits), and the blit count so far.
+    */
+   static unsigned long calls, blits;
+   blits += (unsigned long)n;
+   if (++calls % 50 == 0) {
+      for (int j = 0; j < PT_MAX; j++) {
+         if (!pt[j].res)
+            continue;
+         uint32_t tp = 0, dp = 0;
+         if (sweet_gl_surface_cpu_written)
+            (void)sweet_gl_surface_cpu_written(IOSurfaceGetID(pt[j].surf));
+         if (IOSurfaceLock(pt[j].surf, kIOSurfaceLockReadOnly, NULL) == 0) {
+            const uint8_t *b = IOSurfaceGetBaseAddress(pt[j].surf);
+            memcpy(&tp, b + (size_t)(pt_sh / 2) * IOSurfaceGetBytesPerRow(pt[j].surf) + (size_t)(pt_sw / 2) * 4, 4);
+            IOSurfaceUnlock(pt[j].surf, kIOSurfaceLockReadOnly, NULL);
+         }
+         IOSurfaceRef ds = IOSurfaceLookup(pt[j].disp);
+         if (ds) {
+            if (sweet_gl_surface_cpu_written)
+               (void)sweet_gl_surface_cpu_written(pt[j].disp);
+            if (IOSurfaceLock(ds, kIOSurfaceLockReadOnly, NULL) == 0) {
+               const uint8_t *b = IOSurfaceGetBaseAddress(ds);
+               memcpy(&dp, b + (size_t)(pt_lh / 2) * IOSurfaceGetBytesPerRow(ds) + (size_t)(pt_lw / 2) * 4, 4);
+               IOSurfaceUnlock(ds, kIOSurfaceLockReadOnly, NULL);
+            }
+            CFRelease(ds);
+         }
+         fprintf(stderr, "sweetgl: panel twin check call %lu blits %lu: display %u centre 0x%08x, twin %u centre 0x%08x\n", calls, blits,
+                 pt[j].disp, dp, IOSurfaceGetID(pt[j].surf), tp);
+      }
+   }
    return n;
 }
 
