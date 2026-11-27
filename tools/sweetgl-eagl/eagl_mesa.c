@@ -766,7 +766,9 @@ int sweet_mesa_draw_is_display(void)
  * and the kernel keeps its scaling copy.
  */
 #define PT_MAX 4
-static struct { uint32_t disp; IOSurfaceRef surf; struct pipe_resource *res; } pt[PT_MAX];
+/* src: our own reference to the display surface's resource (run e4f: the import cache (32 entries, LRU) evicted the display surfaces once
+ * CA had imported enough textures; the refresh looked them up there, found nothing and stopped after 57 blits: the panel froze) */
+static struct { uint32_t disp, sw, sh; IOSurfaceRef surf; struct pipe_resource *res, *src; } pt[PT_MAX];
 static int pt_state;   /* 0 not set up, 1 on, -1 off */
 static uint32_t pt_conn, pt_sw, pt_sh, pt_lw, pt_lh, pt_next_evict;
 static int (*pt_call)(uint32_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
@@ -806,8 +808,9 @@ static int pt_setup(void)
 }
 
 /* lazily create (and register) the twin of display surface `disp`; NULL = none */
-static struct pipe_resource *pt_twin(uint32_t disp)
+static struct pipe_resource *pt_twin(const struct cent *de)
 {
+   uint32_t disp = de->id;
    int slot = -1;
    for (int i = 0; i < PT_MAX; i++) {
       if (pt[i].res && pt[i].disp == disp)
@@ -820,6 +823,7 @@ static struct pipe_resource *pt_twin(uint32_t disp)
       uint64_t in[2] = { pt[slot].disp, 0 };
       (void)pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
       pipe_resource_reference(&pt[slot].res, NULL);
+      pipe_resource_reference(&pt[slot].src, NULL);
       CFRelease(pt[slot].surf);
       fprintf(stderr, "sweetgl: panel twin: dropped the pair of display surface %u\n", pt[slot].disp);
       memset(&pt[slot], 0, sizeof(pt[slot]));
@@ -858,6 +862,9 @@ static struct pipe_resource *pt_twin(uint32_t disp)
    pt[slot].disp = disp;
    pt[slot].surf = s;
    pt[slot].res = res;
+   pt[slot].sw = de->w;
+   pt[slot].sh = de->h;
+   pipe_resource_reference(&pt[slot].src, de->res);
    fprintf(stderr, "sweetgl: panel twin: display surface %u -> twin %u (%ux%u bpr %u)\n", disp, ss.id, pt_sw, pt_sh, ss.bytes_per_row);
    return res;
 }
@@ -905,7 +912,7 @@ int sweet_mesa_panel_twin(void)
       pt_state = 1;
    }
    if (e->w == pt_lw && e->h == pt_lh)
-      (void)pt_twin(e->id);   /* a full-screen display surface gets its twin (created and registered once) */
+      (void)pt_twin(e);   /* a full-screen display surface gets its twin (created and registered once) */
    return pt_refresh();
 }
 
@@ -920,20 +927,14 @@ static int pt_refresh(void)
    GET_CURRENT_CONTEXT(ctx);
    int n = 0;
    for (int j = 0; j < PT_MAX; j++) {
-      if (!pt[j].res)
+      if (!pt[j].res || !pt[j].src)
          continue;
-      struct cent *e = NULL;
-      for (int i = 0; i < CACHE_N; i++)
-         if (cache[i].res && cache[i].id == pt[j].disp && cache[i].fmt == FOURCC_B3A8)
-            e = &cache[i];
-      if (!e)
-         continue;   /* the display surface left the import cache: its twin waits (the kernel shows the stale twin only if CA swaps it) */
       struct pipe_blit_info bi;
       memset(&bi, 0, sizeof(bi));
-      bi.src.resource = e->res;
-      bi.src.format = e->res->format;
-      bi.src.box.width = (int)e->w;
-      bi.src.box.height = (int)e->h;
+      bi.src.resource = pt[j].src;
+      bi.src.format = pt[j].src->format;
+      bi.src.box.width = (int)pt[j].sw;
+      bi.src.box.height = (int)pt[j].sh;
       bi.src.box.depth = 1;
       bi.dst.resource = pt[j].res;
       bi.dst.format = pt[j].res->format;
