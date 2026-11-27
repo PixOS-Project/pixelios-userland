@@ -480,9 +480,14 @@ static int sf_find(int fd)
 
 	if (fd < 0 || fstat(fd, &st) != 0)
 		return -1;
-	for (int i = 0; i < MAX_SYNCFILE; i++)
+	/* newest first: Darwin hands a closed pipe's inode out again (run e4d 20261127T102734Z: an older record with the same fd number and
+	 * inode answered first, its BO was gone -> EBADF -> panfrost_batch_submit failed, the panel twin blits were dropped) */
+	for (unsigned k = 1; k <= MAX_SYNCFILE; k++) {
+		int i = (int)((sf_next - k) % MAX_SYNCFILE);
+
 		if (sf[i].ino != 0 && sf[i].fd == fd && sf[i].ino == st.st_ino)
 			return i;
+	}
 	return -1;
 }
 
@@ -577,9 +582,12 @@ static uint32_t pf_bo(int fd)
 
 	if (fd < 0 || fstat(fd, &st) != 0)
 		return 0;
-	for (int i = 0; i < MAX_PRIME; i++)
+	for (unsigned k = 1; k <= MAX_PRIME; k++) {	/* newest first, see sf_find */
+		int i = (int)((pf_next - k) % MAX_PRIME);
+
 		if (pf[i].ino != 0 && pf[i].fd == fd && pf[i].ino == st.st_ino)
 			return bo[pf[i].h].size ? pf[i].h : 0;
+	}
 	return 0;
 }
 
