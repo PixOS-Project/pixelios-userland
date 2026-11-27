@@ -43,6 +43,8 @@ extern void _mesa_BindTexture(unsigned target, unsigned name);
 extern void _mesa_TexParameteri(unsigned target, unsigned pname, int param);   /* ALL-ON T-28 ABGR8 swizzle */
 extern void _mesa_TexImage2D(unsigned target, int level, int internalformat, int width, int height, int border, unsigned format, unsigned type, const void *pixels);
 extern void _mesa_PixelStorei(unsigned pname, int param);
+extern void _mesa_BindBuffer(unsigned target, unsigned buffer);
+extern void _mesa_ActiveTexture(unsigned texture);
 extern unsigned _mesa_GetError(void);
 extern void _mesa_GetIntegerv(unsigned pname, int *params);
 extern const unsigned char *_mesa_GetString(unsigned name);
@@ -583,6 +585,23 @@ void sgl_abgr_on_fbo(unsigned tex)
 
 extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
 
+#define LC_N 256
+struct lc_ent {
+   struct gl_texture_object *obj;
+   unsigned name;
+   IOSurfaceRef s;
+   uint32_t seed, w, h, fmt;
+   uint64_t hash;
+   enum pipe_format pf;
+};
+static struct lc_ent lc[LC_N];
+static void lc_drop(unsigned i);
+static int lc_on(void);
+static void lc_record(const struct sweet_gl_surface *surf, enum pipe_format pf);
+static struct gl_texture_object *lc_bound2d(void);
+static void lc_forget_obj(struct gl_texture_object *o);
+static unsigned lc_n;
+
 static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct sweet_gl_surface *surf, int inverted)
 {
    (void)user; (void)bctx;
@@ -611,7 +630,47 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
    int prev = 0;
    _mesa_GetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
    _mesa_BindTexture(GL_TEXTURE_2D, tex);
-   int r = bind_to_current_texture(surf);
+   int r = -EINVAL, copied = 0;
+   if (lc_n) {   /* live copy: the same surface again on its texture (CA re-attaches every frame) skips the import that cannot succeed; seed checks stay in the pre-draw */
+      struct gl_texture_object *o = lc_bound2d();
+      for (unsigned i = 0; i < lc_n; i++) if (lc[i].obj == o) {
+         if (IOSurfaceGetID(lc[i].s) == surf->id && lc[i].w == surf->w && lc[i].h == surf->h) { copied = 1; r = 0; sweet_drm_mali_release_surface(surf->id); }
+         else lc_drop(i);   /* the texture now gets another surface */
+         break;
+      }
+   }
+   if (!copied) r = bind_to_current_texture(surf);
+   /*
+    * Live copy, attach side (cheetah f11 log 20261127T141607Z: 'import of surface id 87 fmt 0x0 pipe fmt 84 23x23 pitch 92 failed: errno 22'): a
+    * CPU-drawn glyph surface whose pitch is not a multiple of 64 cannot be imported and its texture stayed empty. With SWEETGL_LIVECOPY it is copied
+    * from the CPU mapping instead (and re-copied when its seed changes); the ABGR8 swizzle below then applies to the copy as it would to an import.
+    */
+   if (r == -EINVAL && lc_on() && (surf->bytes_per_row % 64) != 0 && surf->len <= (4u << 20) && surf->format != FOURCC_B3A8 && surf->format != FOURCC_W30R) {
+      IOSurfaceRef s = IOSurfaceLookup(surf->id);
+      if (s) {
+         if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0) {
+            struct sweet_gl_surface cs = *surf;
+            unsigned saved = gl_hint;
+            gl_hint = 0;
+            enum pipe_format pf = surface_pipe_format(&cs);
+            gl_hint = saved;
+            cs.cpu = IOSurfaceGetBaseAddress(s);
+            int rl = 0, pub = 0;
+            _mesa_GetIntegerv(0x0CF2 /* UNPACK_ROW_LENGTH */, &rl);
+            _mesa_GetIntegerv(0x88EF /* PIXEL_UNPACK_BUFFER_BINDING */, &pub);
+            if (rl) _mesa_PixelStorei(0x0CF2, 0);
+            if (pub) _mesa_BindBuffer(0x88EF, 0);
+            int u = pf != PIPE_FORMAT_NONE && cs.cpu ? upload_surface(&cs, pf) : -EINVAL;
+            if (rl) _mesa_PixelStorei(0x0CF2, rl);
+            if (pub) _mesa_BindBuffer(0x88EF, (unsigned)pub);
+            if (u == 0) { lc_record(&cs, pf); r = 0; copied = 1; }
+            IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+            static unsigned na;
+            if (na < 32) { na++; fprintf(stderr, "sweetgl: LIVECOPY attach copy surface %u %ux%u pitch %u pipe fmt %d tex %u: %d\n", surf->id, surf->w, surf->h, surf->bytes_per_row, (int)pf, (unsigned)tex, u); }
+         }
+         CFRelease(s);
+      }
+   }
    if (!r && surf->format == FOURCC_B3A8)
       pt_pending = surf->id;
    /*
@@ -619,7 +678,7 @@ static int be_attach_surface(void *user, void *bctx, uint32_t tex, const struct 
     * striped: the GPU read DRAM while part of the CPU's writes were still in its cache. Clean them here as texImageIOSurface does; CA's own render
     * targets ('b3a8' display surfaces, 'w30r' intermediates) are written by the GPU and are skipped (cost: they are large and attached every frame).
     */
-   if (!r && sweet_gl_surface_cpu_written && surf->format != FOURCC_B3A8 && surf->format != FOURCC_W30R && surf->len <= (4u << 20))
+   if (!r && !copied && sweet_gl_surface_cpu_written && surf->format != FOURCC_B3A8 && surf->format != FOURCC_W30R && surf->len <= (4u << 20))
       (void)sweet_gl_surface_cpu_written(surf->id);
    if (!r && surf->format == 0) {   /* ALL-ON T-28: ABGR8 CPU images (see abgr_after_attach) */
       unsigned saved = gl_hint;
@@ -692,6 +751,7 @@ static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_su
       static unsigned uploads;
       if (uploads < 16) { uploads++; fprintf(stderr, "sweetgl: upload surface id %u pipe fmt %d %ux%u pitch %u (copy path)\n", surf->id, (int)upf, surf->w, surf->h, surf->bytes_per_row); }
       r = upload_surface(surf, upf);
+      if (r == 0 && lc_on()) lc_record(surf, upf);
       sweet_drm_mali_release_surface(surf->id);   /* the ObjC layer imported it (selector 5), the copy path never hands it to Mesa: boClose (review F1) */
    } else {
       r = bind_to_current_texture(surf);
@@ -702,6 +762,155 @@ static int be_tex_image_surface(void *user, void *bctx, const struct sweet_gl_su
    }
    gl_hint = 0;
    return r;
+}
+
+
+/*
+ * Live copy (env SWEETGL_LIVECOPY=1|2, cheetah 2026-11-27, run f11). Without kernel patch 0159 (sweetsurf_rowalign=0) small CA glyph surfaces have
+ * pitches that are not multiples of 64 and take the copy path above: ONE snapshot at texImageIOSurface time. SpringBoard often draws the glyph
+ * after that call, so the snapshot stayed empty (Settings chevrons as grey boxes, the search magnifier as a white square, the Focus moon/bed as
+ * squares). Each copied texture object is remembered with its IOSurface (retained) and the surface seed of the copy; before every draw the 2D
+ * textures bound on units 0..7 are checked and a changed seed (mode 2: also a changed content hash, surfaces up to 256 KiB) re-uploads the surface
+ * into the same texture object. Entries are dropped when CA re-specifies or deletes the texture (gli_table.c hooks) or attaches a surface to it.
+ */
+static int lc_mode = -1;
+static unsigned long lc_reup, lc_reup_hash, lc_checks;
+
+static int lc_on(void)
+{
+   if (lc_mode < 0) {
+      const char *e = getenv("SWEETGL_LIVECOPY");
+      lc_mode = e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
+      if (lc_mode) fprintf(stderr, "sweetgl: LIVECOPY mode %d: copy-path textures follow their IOSurface seed%s\n", lc_mode, lc_mode == 2 ? " and content hash" : "");
+   }
+   return lc_mode;
+}
+
+static uint64_t lc_hash(const void *p, uint32_t bpr, uint32_t w_bytes, uint32_t h)
+{
+   uint64_t x = 1469598103934665603ull;
+   for (uint32_t y = 0; y < h; y++) {
+      const uint64_t *r = (const uint64_t *)((const unsigned char *)p + (size_t)y * bpr);
+      uint32_t n = w_bytes / 8, i;
+      for (i = 0; i < n; i++) x = (x ^ r[i]) * 1099511628211ull;
+      for (i = n * 8; i < w_bytes; i++) x = (x ^ ((const unsigned char *)p)[(size_t)y * bpr + i]) * 1099511628211ull;
+   }
+   return x;
+}
+
+static void lc_drop(unsigned i)
+{
+   if (lc[i].s) CFRelease(lc[i].s);
+   lc[i] = lc[--lc_n];
+   memset(&lc[lc_n], 0, sizeof lc[lc_n]);
+}
+
+static struct gl_texture_object *lc_bound2d(void)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   if (!ctx) return NULL;
+   return ctx->Texture.Unit[ctx->Texture.CurrentUnit].CurrentTex[TEXTURE_2D_INDEX];
+}
+
+/* forget the entry of a texture object (attach, re-specification) */
+static void lc_forget_obj(struct gl_texture_object *o)
+{
+   for (unsigned i = 0; i < lc_n; i++) if (lc[i].obj == o) { lc_drop(i); return; }
+}
+
+void sweet_mesa_livecopy_forget_bound(void);   /* gli_table.c: glTexImage2D / glTexStorage2D on the bound 2D texture */
+void sweet_mesa_livecopy_forget_bound(void)
+{
+   if (lc_n) lc_forget_obj(lc_bound2d());
+}
+
+void sweet_mesa_livecopy_forget_names(int n, const unsigned *names);   /* gli_table.c: glDeleteTextures */
+void sweet_mesa_livecopy_forget_names(int n, const unsigned *names)
+{
+   if (!lc_n || !names) return;
+   for (int k = 0; k < n && k < 256; k++)
+      for (unsigned i = 0; i < lc_n; i++) if (names[k] && lc[i].name == names[k]) { lc_drop(i); break; }
+}
+
+/* after a successful copy-path upload into the bound 2D texture */
+static void lc_record(const struct sweet_gl_surface *surf, enum pipe_format pf)
+{
+   struct gl_texture_object *o = lc_bound2d();
+   if (!o) return;
+   lc_forget_obj(o);
+   if (surf->format == SGL_FMT_PLANE_R8 || surf->format == SGL_FMT_PLANE_RG8) return;   /* YCbCr planes (the poster) stay one-shot copies */
+   lc_forget_obj(o);
+   if (lc_n == LC_N) { static int full; if (!full++) sweet_gap("surface", "LIVECOPY table full (%u): oldest entry dropped", LC_N); lc_drop(0); }
+   IOSurfaceRef s = IOSurfaceLookup(surf->id);
+   if (!s) return;
+   struct lc_ent *e = &lc[lc_n++];
+   e->obj = o; e->name = o->Name; e->s = s; e->seed = IOSurfaceGetSeed(s);
+   e->w = surf->w; e->h = surf->h; e->fmt = surf->format; e->pf = pf; e->hash = 0;
+   if (lc_mode == 2 && surf->cpu && (uint64_t)surf->bytes_per_row * surf->h <= (256u << 10))
+      e->hash = lc_hash(surf->cpu, surf->bytes_per_row, surf->w * pipe_bpp(pf), surf->h);
+}
+
+/* re-upload entry e into the texture bound on the active unit (CA's unpack state saved and restored) */
+static void lc_reupload(struct lc_ent *e, int by_hash)
+{
+   if (IOSurfaceLock(e->s, kIOSurfaceLockReadOnly, NULL) != 0) return;
+   struct sweet_gl_surface ss = { .id = IOSurfaceGetID(e->s), .va = 0, .len = IOSurfaceGetAllocSize(e->s), .w = e->w, .h = e->h, .format = e->fmt };
+   ss.bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRow(e->s);
+   ss.cpu = IOSurfaceGetBaseAddress(e->s);
+   int rl = 0, sp = 0, sr = 0, pub = 0;
+   _mesa_GetIntegerv(0x0CF2 /* UNPACK_ROW_LENGTH */, &rl);
+   _mesa_GetIntegerv(0x0CF4 /* UNPACK_SKIP_PIXELS */, &sp);
+   _mesa_GetIntegerv(0x0CF3 /* UNPACK_SKIP_ROWS */, &sr);
+   _mesa_GetIntegerv(0x88EF /* PIXEL_UNPACK_BUFFER_BINDING */, &pub);
+   if (rl) _mesa_PixelStorei(0x0CF2, 0);
+   if (sp) _mesa_PixelStorei(0x0CF4, 0);
+   if (sr) _mesa_PixelStorei(0x0CF3, 0);
+   if (pub) _mesa_BindBuffer(0x88EF, 0);
+   int r = ss.cpu ? upload_surface(&ss, e->pf) : -EINVAL;
+   if (rl) _mesa_PixelStorei(0x0CF2, rl);
+   if (sp) _mesa_PixelStorei(0x0CF4, sp);
+   if (sr) _mesa_PixelStorei(0x0CF3, sr);
+   if (pub) _mesa_BindBuffer(0x88EF, (unsigned)pub);
+   if (lc_mode == 2 && ss.cpu && (uint64_t)ss.bytes_per_row * ss.h <= (256u << 10)) e->hash = lc_hash(ss.cpu, ss.bytes_per_row, ss.w * pipe_bpp(e->pf), ss.h);
+   IOSurfaceUnlock(e->s, kIOSurfaceLockReadOnly, NULL);
+   e->seed = IOSurfaceGetSeed(e->s);
+   lc_reup++;
+   if (by_hash) lc_reup_hash++;
+   if (r) { static unsigned nf; if (nf++ < 16) sweet_gap("surface", "LIVECOPY re-upload of surface %u failed: %d", ss.id, r); }
+   else if (lc_reup <= 64 || (lc_reup & 1023) == 0)
+      fprintf(stderr, "sweetgl: LIVECOPY re-upload #%lu surface %u %ux%u tex %u (%s; entries %u, checks %lu, by hash %lu)\n", lc_reup, ss.id, ss.w, ss.h, e->name, by_hash ? "content" : "seed", lc_n, lc_checks, lc_reup_hash);
+}
+
+void sweet_mesa_livecopy_predraw(void);   /* gli_table.c: before every draw */
+void sweet_mesa_livecopy_predraw(void)
+{
+   if (!lc_n) return;
+   GET_CURRENT_CONTEXT(ctx);
+   if (!ctx) return;
+   unsigned act = ctx->Texture.CurrentUnit, switched = 0;
+   for (unsigned u = 0; u < 8 && u < ARRAY_SIZE(ctx->Texture.Unit); u++) {
+      struct gl_texture_object *o = ctx->Texture.Unit[u].CurrentTex[TEXTURE_2D_INDEX];
+      if (!o) continue;
+      for (unsigned i = 0; i < lc_n; i++) {
+         struct lc_ent *e = &lc[i];
+         if (e->obj != o) continue;
+         if (e->name != o->Name) { lc_drop(i); break; }
+         lc_checks++;
+         int by_hash = 0;
+         if (IOSurfaceGetSeed(e->s) == e->seed) {
+            if (lc_mode != 2 || !e->hash) break;
+            const void *p = IOSurfaceGetBaseAddress(e->s);
+            uint32_t bpr = (uint32_t)IOSurfaceGetBytesPerRow(e->s);
+            if (!p || lc_hash(p, bpr, e->w * pipe_bpp(e->pf), e->h) == e->hash) break;
+            by_hash = 1;
+         }
+         _mesa_ActiveTexture(0x84C0 + u);
+         switched = 1;
+         lc_reupload(e, by_hash);
+         break;
+      }
+   }
+   if (switched) _mesa_ActiveTexture(0x84C0 + act);
 }
 
 static int be_flush(void *user, void *bctx)

@@ -191,6 +191,13 @@ static void hook_compressedtexsubimage2d(void *rctx, unsigned target, int level,
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, int, const void *))orig_ctsi)(rctx, target, level, x, y, w, h, fmt, size, data);
 }
 
+/* live copy (eagl_mesa.c, env SWEETGL_LIVECOPY): weak, absent in builds without eagl_mesa */
+extern void sweet_mesa_livecopy_predraw(void) __attribute__((weak));
+extern void sweet_mesa_livecopy_forget_bound(void) __attribute__((weak));
+extern void sweet_mesa_livecopy_forget_names(int n, const unsigned *names) __attribute__((weak));
+
+static int sh_ctx_ok(void *rctx);
+
 static void hook_teximage2d(void *rctx, unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt, unsigned type, const void *px)
 {
 	if (trace && level == 0 && (w <= 0 || h <= 0)) sweet_gap("tex", "TexImage2D level 0 with a zero or negative size");   /* g100: an empty mask backing would leave unit 1 unusable */
@@ -202,6 +209,7 @@ static void hook_teximage2d(void *rctx, unsigned target, int level, int ifmt, in
 		    target, level, (unsigned)ifmt, w, h, fmt, type, px, al, rl);
 	}
 	if (trace && up_n < GLI_UP_MAX && sweet_gli_ensure_current && sweet_gli_ensure_current(rctx) == 0) up_log("TexImage2D", w, h, fmt, type, px);
+	if (level == 0 && sweet_mesa_livecopy_forget_bound && sh_ctx_ok(rctx)) sweet_mesa_livecopy_forget_bound();   /* CA re-specifies the texture: no longer a live copy */
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))orig_ti)(rctx, target, level, ifmt, w, h, border, fmt, type, px);
 }
 
@@ -679,6 +687,7 @@ static void rect_pre_draw(void *rctx)
 	struct rprog rp;
 	int found = 0;
 	memset(&rp, 0, sizeof rp);
+	if (sweet_mesa_livecopy_predraw && sh_ctx_ok(rctx)) sweet_mesa_livecopy_predraw();   /* before the rect scale: a re-upload keeps the size */
 	if (!nrprogs || !sh_ctx_ok(rctx)) return;
 	_mesa_GetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &cur);
 	pthread_mutex_lock(&rprog_mu);   /* copy the record of THIS context's program under the lock, GL calls outside it (review gli-gap-rect-default #5) */
@@ -847,7 +856,7 @@ int sweet_nameq_selftest(void)
 	return 0;
 }
 static void hook_gentextures_nq(void *rctx, int n, unsigned *names) { nq_gen(&nq_tex, rctx, n, names); }
-static void hook_deletetextures_nq(void *rctx, int n, const unsigned *names) { nq_del(&nq_tex, rctx, n, names); }
+static void hook_deletetextures_nq(void *rctx, int n, const unsigned *names) { if (sweet_mesa_livecopy_forget_names && sh_ctx_ok(rctx)) sweet_mesa_livecopy_forget_names(n, names); nq_del(&nq_tex, rctx, n, names); }
 static void hook_genframebuffers_nq(void *rctx, int n, unsigned *names) { nq_gen(&nq_fbo, rctx, n, names); }
 static void hook_deleteframebuffers_nq(void *rctx, int n, const unsigned *names) { nq_del(&nq_fbo, rctx, n, names); }
 
