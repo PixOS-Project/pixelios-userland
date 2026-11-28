@@ -942,7 +942,27 @@ static int dev_query(struct drm_panthor_dev_query *q)
 	return 0;
 }
 
+/*
+ * cheetah 2026-11-28 (stutter, kernel repo xnu 0447 header / runs uxF-uxG2): a GROUP_SUBMIT's wait sync ops were waited on the CPU before the
+ * stream went to the GPU. Mesa makes each job wait for the previous job's syncobj, so the CPU blocked in csf_wait before every submit and CPU
+ * and GPU never overlapped (~60% of backboardd's kernel samples in csf_wait, also with the non-blocking glFlush). A point that a job on the SAME
+ * group will signal needs no CPU wait: one queue runs its streams in order (queue 0 only here), so the dependency holds on the GPU. Other
+ * groups' points and anything not yet submitted still wait. waitg = the submitting group (0 = always wait). SWEETGL_SAMEQ=0 = old behaviour.
+ */
+static int sameq_on(void)
+{
+	static int on = -1;
+	if (on < 0) { const char *e = getenv("SWEETGL_SAMEQ"); on = !(e && e[0] == '0'); }
+	return on;
+}
+
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg);
 static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq)
+{
+	return run_syncs_w(a, wait, g, seq, 0);
+}
+
+static int run_syncs_w(const struct drm_panthor_obj_array *a, int wait, uint32_t g, uint64_t seq, uint32_t waitg)
 {
 	for (uint32_t i = 0; i < a->count; i++) {
 		const struct drm_panthor_sync_op *op = (const void *)(uintptr_t)(a->array + (uint64_t)i * a->stride);
@@ -953,6 +973,12 @@ static int run_syncs(const struct drm_panthor_obj_array *a, int wait, uint32_t g
 		if (op->handle == 0 || op->handle > MAX_SYNC)
 			return fail(EINVAL);
 		if (wait && !is_signal) {
+			if (waitg && sameq_on() && so[op->handle].grp == waitg && so[op->handle].pend_val >= point) {
+				static unsigned skipped;
+				if (skipped++ < 4)
+					dbg("sweet_drm_csf: same-queue wait so %u point %llu left to the GPU (group %u, in order)\n", op->handle, (unsigned long long)point, waitg);
+				continue;
+			}
 			if (so_wait_point(op->handle, point, now_ns() + 10000000000ull) != 0)
 				return -1;
 		} else if (!wait && is_signal) {
@@ -1016,7 +1042,7 @@ static int group_submit(struct drm_panthor_group_submit *s)
 
 		if (q->queue_index != 0)
 			return fail(EINVAL);
-		if (run_syncs(&q->syncs, 1, 0, 0))
+		if (run_syncs_w(&q->syncs, 1, 0, 0, g))
 			return -1;
 		if (q->stream_size) {
 			uint64_t in[3] = { g, q->stream_addr, q->stream_size }, out = 0;
