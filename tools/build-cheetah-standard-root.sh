@@ -9,7 +9,7 @@
 #   PIXOS_CHEETAH_BT=1              keeps com.apple.bluetoothd (BT runs on gs201; without it mediaserverd floods launchd, ~1.2 cores idle load)
 #   PIXOS_BLUETOOL_BIN              pixos-bluetool replaces com.apple.BlueTool (stock BlueTool never opens the transport; pixelios-userland bluetool/)
 #   PIXOS_SWEETGL_DYLIB             /usr/lib/libsweetgl.dylib (GPU renderer loaded by backboardd through the boot-arg sweetenv)
-#   PIXOS_WEBKIT_NOACCEL=1          WebKitDebugAcceleratedDrawingEnabled=false (Safari page content test, see tweak_webkit)
+#   PIXOS_WEBKIT_NOACCEL=0          off: WebKit ignored it (root 26); Safari needs the sRGB display gamut of the kernel repo's mkadt (cheetah default)
 #   PIXOS_DEVICE_NAME="Pixel 7 Pro" Settings > About > Name
 # No dev overlay is needed at boot any more: an overlay that carries launchd.plist replaces the root's whole job list.
 # Inputs outside git: the IPSW, the signed pixos-bluetool and libsweetgl builds (default paths below, override with the env names above).
@@ -23,7 +23,7 @@ export PIXOS_BOARD=cheetah
 export PIXOS_CHEETAH_BT=1
 export PIXOS_BLUETOOL_BIN=${PIXOS_BLUETOOL_BIN:-$A/bluetool/pixos-bluetool}
 export PIXOS_SWEETGL_DYLIB=${PIXOS_SWEETGL_DYLIB:-$here/mesa-csf/libsweetgl.dylib}
-export PIXOS_WEBKIT_NOACCEL=${PIXOS_WEBKIT_NOACCEL:-1}
+export PIXOS_WEBKIT_NOACCEL=${PIXOS_WEBKIT_NOACCEL:-0}   # root 26 test: not honoured by WebKit; the fix was the sRGB ADT gamut
 export PIXOS_DEVICE_NAME=${PIXOS_DEVICE_NAME:-Pixel 7 Pro}
 export APFS_FUSE=${APFS_FUSE:-$A/tools/apfs-fuse/build/apfs-fuse}
 for f in "$PIXOS_BLUETOOL_BIN" "$PIXOS_SWEETGL_DYLIB" "$APFS_FUSE"; do
