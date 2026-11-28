@@ -947,12 +947,14 @@ static int dev_query(struct drm_panthor_dev_query *q)
  * stream went to the GPU. Mesa makes each job wait for the previous job's syncobj, so the CPU blocked in csf_wait before every submit and CPU
  * and GPU never overlapped (~60% of backboardd's kernel samples in csf_wait, also with the non-blocking glFlush). A point that a job on the SAME
  * group will signal needs no CPU wait: one queue runs its streams in order (queue 0 only here), so the dependency holds on the GPU. Other
- * groups' points and anything not yet submitted still wait. waitg = the submitting group (0 = always wait). SWEETGL_SAMEQ=0 = old behaviour.
+ * groups' points and anything not yet submitted still wait. waitg = the submitting group (0 = always wait). Opt-in only (SWEETGL_SAMEQ=1), see sameq_on.
  */
 static int sameq_on(void)
 {
 	static int on = -1;
-	if (on < 0) { const char *e = getenv("SWEETGL_SAMEQ"); on = !(e && e[0] == '0'); }
+	/* default OFF: run uxG3 (cycle-20261128T224*): with the skip the GPU queue went fatal (CS fatal 0x40 in a loop) and the UI froze. Opt-in
+	 * SWEETGL_SAMEQ=1 for experiments only. */
+	if (on < 0) { const char *e = getenv("SWEETGL_SAMEQ"); on = e && e[0] == '1'; }
 	return on;
 }
 
