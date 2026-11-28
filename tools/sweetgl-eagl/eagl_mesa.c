@@ -343,11 +343,18 @@ static struct cent {
  * create BGRA surfaces of that size too (run g1, cycle-20261128T153702Z.log: backboardd ids 2/4, SpringBoard 51, MobileSafari 781).
  * A BGRA one counts only once backboardd has drawn into it; the others are only sampled here.
  */
+/*
+ * Run g2 (cycle-20261128T154900Z.log): backboardd also renders into SpringBoard's full-screen BGRA surfaces (ids 53/59; with P3 they were
+ * SpringBoard's 'w30r' ones) and their twins overflowed SweetFramebuffer's 8-slot twin table, so the real display surfaces lost theirs.
+ * CA's display surfaces are the ones backboardd creates itself; only the kernel knows the creator (a dyld interpose of IOSurfaceCreate saw
+ * nothing, run g3): selector 121 refuses a twin for another process' surface (xnu patch 0443, kIOReturnNotPermitted) and pt_twin then
+ * marks the entry rt = 2, never a display surface again.
+ */
 static int is_display_ent(const struct cent *e)
 {
    if (e->fmt == FOURCC_B3A8)
       return 1;
-   return e->fmt == FOURCC_BGRA && e->rt && ((e->w == 1125 && e->h == 2436) || (e->w == 2436 && e->h == 1125));
+   return e->fmt == FOURCC_BGRA && e->rt == 1 && ((e->w == 1125 && e->h == 2436) || (e->w == 2436 && e->h == 1125));
 }
 static unsigned long tick;
 static uint32_t pt_pending;   /* panel twins: the display surface ('b3a8') CA attached last; scaled at the next glFlush (run e4b: CA unbinds before glFlush) */
@@ -621,12 +628,32 @@ extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
  */
 static void seed_clean(const struct sweet_gl_surface *surf)
 {
-   static struct { uint32_t id, seed; } t[64];
+   /* bm1 (cycle-20261128T174318Z.log): with sRGB every display surface is a >4 MB BGRA one and comes here on every attach (every frame);
+    * the IOSurfaceRef is kept in the table (one IOSurfaceLookup per surface, not per frame); env SWEETGL_SEEDCLEAN=0 turns the check off */
+   static struct { uint32_t id, seed; IOSurfaceRef ref; } t[64];
    static unsigned next, logged;
-   IOSurfaceRef s = IOSurfaceLookup(surf->id);
-   if (!s)
+   static int on = -1;
+   if (on < 0) { const char *e = getenv("SWEETGL_SEEDCLEAN"); on = !(e && e[0] == '0'); }
+   if (!on)
       return;
+   unsigned i;
+   for (i = 0; i < 64 && !(t[i].ref && t[i].id == surf->id); i++)
+      ;
+   if (i == 64) {
+      IOSurfaceRef nr = IOSurfaceLookup(surf->id);
+      if (!nr)
+         return;
+      i = next++ % 64;
+      if (t[i].ref)
+         CFRelease(t[i].ref);
+      t[i].id = surf->id;
+      t[i].ref = nr;
+      t[i].seed = 0;   /* a fresh surface: a seed past 0 means it was written by the CPU already */
+   }
+   IOSurfaceRef s = t[i].ref;
    uint32_t seed = IOSurfaceGetSeed(s);
+   if (seed == t[i].seed)
+      return;   /* no CPU write since the last look: nothing to clean (bm1: the witness below ran on every attach before this check) */
    unsigned nz = 0, sampled = 0;   /* witness: non-zero 32-bit words in up to 64 sampled rows x 64 words, first 16 cleans */
    if (logged < 16 && IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0) {
       const uint8_t *base = IOSurfaceGetBaseAddress(s);
@@ -640,17 +667,6 @@ static void seed_clean(const struct sweet_gl_surface *surf)
       }
       IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
    }
-   CFRelease(s);
-   unsigned i;
-   for (i = 0; i < 64 && t[i].id != surf->id; i++)
-      ;
-   if (i == 64) {
-      i = next++ % 64;
-      t[i].id = surf->id;
-      t[i].seed = 0;   /* a fresh surface: a seed past 0 means it was written by the CPU already */
-   }
-   if (seed == t[i].seed)
-      return;
    t[i].seed = seed;
    (void)sweet_gl_surface_cpu_written(surf->id);
    if (logged < 16) {
@@ -1273,6 +1289,14 @@ static struct pipe_resource *pt_twin(const struct cent *de)
    }
    uint64_t in[2] = { disp, ss.id };
    int r = pt_call(pt_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+   if (r == (int)0xe00002e2 /* kIOReturnNotPermitted: xnu 0443, another process created this surface */ && de->fmt == FOURCC_BGRA) {
+      pipe_resource_reference(&res, NULL);
+      CFRelease(s);
+      ((struct cent *)de)->rt = 2;
+      static unsigned nd;
+      if (nd < 8) { nd++; fprintf(stderr, "sweetgl: panel twin: surface %u is not this process' display surface (kernel refused), no twin\n", disp); }
+      return NULL;
+   }
    if (r) {
       pipe_resource_reference(&res, NULL);
       CFRelease(s);
