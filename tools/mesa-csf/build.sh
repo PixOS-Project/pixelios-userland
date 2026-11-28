@@ -37,7 +37,7 @@ mkdir -p cross && sed "s#@ARTIFACTS@#$A#g" "$here"/ios-arm64.ini.in > cross/ios-
 	-Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dexpat=disabled -Dshader-cache=enabled)
 # shader-cache: pan_disk_cache.c asserted on an ELF build-id note, which a Mach-O has none of (observed: SIGABRT in panfrost_disk_cache_init, run csf9);
 # 0003 keys the cache by the image's LC_UUID instead (cheetah 2026-11-27). The cache directory comes from MESA_SHADER_CACHE_DIR (sweetenv).
-(cd build-ios && meson configure -Dshader-cache=enabled >/dev/null)
+(cd build-ios && meson configure -Dshader-cache=enabled -Db_ndebug=true >/dev/null)   # 2026-11-28: no Mesa asserts in the per-draw path (stutter)
 T=$(ninja -C build-ios -t targets all | grep -E '\.a: ' | sed 's/: .*//' | grep -v 'gtest\|standalone\|galliumvl\|isaspec\|libloader\|pipe_loader')
 PATH="$M/host-bin:$PATH" ninja -C build-ios $T
 echo "RESULT: PASS mesa $V iOS static libraries in $M/build-ios"
