@@ -599,6 +599,52 @@ void sgl_abgr_on_fbo(unsigned tex)
 }
 
 extern int sweet_gl_surface_cpu_written(uint32_t id) __attribute__((weak));
+/*
+ * cheetah 2026-11-28 (Safari black page, run sf1 cycle-20261128T095049Z.log): com.apple.WebKit.GPU draws the page tiles with the CPU into
+ * 1125x1536 'w30r' surfaces (6.9 MB). The clean above skips 'w30r' / 'b3a8' (CA's own GPU render targets) and anything over 4 MB, so the GPU
+ * sampled DRAM the CPU had not written back yet: black page content. For the skipped surfaces the IOSurface seed decides: the kernel bumps it on
+ * every write-unlock (SweetSurface trapUnlock), so a changed seed means a CPU writer since the last look; CA's GPU-rendered targets keep their
+ * seed and cost one lookup. Table of the last seen seeds, 64 entries, round-robin replacement.
+ */
+static void seed_clean(const struct sweet_gl_surface *surf)
+{
+   static struct { uint32_t id, seed; } t[64];
+   static unsigned next, logged;
+   IOSurfaceRef s = IOSurfaceLookup(surf->id);
+   if (!s)
+      return;
+   uint32_t seed = IOSurfaceGetSeed(s);
+   unsigned nz = 0, sampled = 0;   /* witness: non-zero 32-bit words in up to 64 sampled rows x 64 words, first 16 cleans */
+   if (logged < 16 && IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0) {
+      const uint8_t *base = IOSurfaceGetBaseAddress(s);
+      if (base && surf->h && surf->bytes_per_row >= 4) {
+         for (uint32_t r = 0; r < surf->h && sampled < 4096; r += (surf->h + 63) / 64) {
+            const uint32_t *row = (const uint32_t *)(base + (uint64_t)r * surf->bytes_per_row);
+            uint32_t words = surf->bytes_per_row / 4, step = words > 64 ? words / 64 : 1;
+            for (uint32_t c = 0; c < words && sampled < 4096; c += step, sampled++)
+               nz += row[c] != 0;
+         }
+      }
+      IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+   }
+   CFRelease(s);
+   unsigned i;
+   for (i = 0; i < 64 && t[i].id != surf->id; i++)
+      ;
+   if (i == 64) {
+      i = next++ % 64;
+      t[i].id = surf->id;
+      t[i].seed = 0;   /* a fresh surface: a seed past 0 means it was written by the CPU already */
+   }
+   if (seed == t[i].seed)
+      return;
+   t[i].seed = seed;
+   (void)sweet_gl_surface_cpu_written(surf->id);
+   if (logged < 16) {
+      logged++;
+      fprintf(stderr, "sweetgl: seed clean surface %u %ux%u fmt 0x%x len %llu seed %u nonzero %u/%u\n", surf->id, surf->w, surf->h, (unsigned)surf->format, (unsigned long long)surf->len, seed, nz, sampled);
+   }
+}
 
 #define LC_N 256
 struct lc_ent {
@@ -695,6 +741,8 @@ static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const s
     */
    if (!r && !copied && sweet_gl_surface_cpu_written && surf->format != FOURCC_B3A8 && surf->format != FOURCC_W30R && surf->len <= (4u << 20))
       (void)sweet_gl_surface_cpu_written(surf->id);
+   else if (!r && !copied && sweet_gl_surface_cpu_written)
+      seed_clean(surf);
    if (!r && surf->format == 0) {   /* ALL-ON T-28: ABGR8 CPU images (see abgr_after_attach) */
       unsigned saved = gl_hint;
       gl_hint = 0; gl_hint_type = 0;
