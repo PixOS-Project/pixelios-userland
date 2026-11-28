@@ -715,6 +715,21 @@ def tweak_sweetgl(fs):
     fs.write(SWEETGL_PATH, data, 0, 0, 0o755)
     print(f'libsweetgl: installed /{SWEETGL_PATH} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})')
 
+    # the backboardd job carries the injection too, as tools/overlay-ios-root.sh does and tools/check-ios-root.py requires when the dylib is in the
+    # image; the kernel's sweetenv APPENDS its assignments at exec (xnu patch 0110), both name libsweetgl and CA_FORCE_TIMER=1
+    def fix(pl):
+        n = 0
+        for job in pl['LaunchDaemons'].values():
+            if job.get('Label') == 'com.apple.backboardd':
+                env = job.setdefault('EnvironmentVariables', {})
+                env['DYLD_INSERT_LIBRARIES'] = '/' + SWEETGL_PATH
+                env['CA_FORCE_TIMER'] = '1'
+                n += 1
+        if n != 1:
+            raise RuntimeError(f'libsweetgl: expected one com.apple.backboardd job in launchd.plist, found {n}')
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    print('libsweetgl: backboardd job DYLD_INSERT_LIBRARIES=/%s CA_FORCE_TIMER=1' % SWEETGL_PATH)
+
 
 WEBKIT_ENV = 'PIXOS_WEBKIT_NOACCEL'             # "1" = WebKit backing stores without accelerated drawing (cheetah Safari black page test)
 WEBKIT_PREFS = {'WebKitDebugAcceleratedDrawingEnabled': False}
