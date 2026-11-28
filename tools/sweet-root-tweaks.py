@@ -9,7 +9,7 @@
 Both modes run the same tweaks (apply) over a small file-system object: Live edits a directory, Plan records
 what Live would do. Paths given to the object are relative to the root.
 """
-import fnmatch, io, ipaddress, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
+import fnmatch, hashlib, io, ipaddress, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
 
 BUILD = '20H392'
 VERSION = '16.7.16'
@@ -696,6 +696,42 @@ def tweak_coreaudio_trace(fs):
     print('coreaudio trace: %s DEFAULT-OPTIONS Level=%r TTL=%r' % (CATRACE_LOGPROFILE, CATRACE_LEVEL, CATRACE_TTL))
 
 
+SWEETGL_ENV = 'PIXOS_SWEETGL_DYLIB'            # path of a signed arm64 libsweetgl.dylib (cheetah GPU renderer); unset = default root unchanged
+SWEETGL_PATH = 'usr/lib/libsweetgl.dylib'
+
+
+def tweak_sweetgl(fs):
+    # cheetah standard root (user 2026-11-28: today's working state becomes the default): backboardd loads /usr/lib/libsweetgl.dylib through the
+    # boot-arg sweetenv (DYLD_INSERT_LIBRARIES); until now a dev overlay carried it, and that overlay also replaced launchd.plist (it hid bluetoothd).
+    src = os.environ.get(SWEETGL_ENV)
+    if not src:
+        print(f'libsweetgl: not installed ({SWEETGL_ENV} unset), default root unchanged')
+        return
+    with open(src, 'rb') as f:
+        data = f.read()
+    if not macho_signed(data):
+        raise RuntimeError(f'libsweetgl: {src} has no LC_CODE_SIGNATURE (sign it with ldid -S)')
+    fs.makedirs(os.path.dirname(SWEETGL_PATH))
+    fs.write(SWEETGL_PATH, data, 0, 0, 0o755)
+    print(f'libsweetgl: installed /{SWEETGL_PATH} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})')
+
+
+WEBKIT_ENV = 'PIXOS_WEBKIT_NOACCEL'             # "1" = WebKit backing stores without accelerated drawing (cheetah Safari black page test)
+WEBKIT_PREFS = {'WebKitDebugAcceleratedDrawingEnabled': False}
+
+
+def tweak_webkit(fs):
+    # cheetah 2026-11-28 (kernel repo WIFI-BT-PLAN-2026-11-27.md, sf9): com.apple.WebKit.GPU write-unlocks its page tiles ('w30r'/'b3a8' IOSurfaces) but
+    # writes nothing into them, so Safari's page stays black. WebKit reads the defaults-overridable preference AcceleratedDrawingEnabled from the
+    # UI process' standard defaults under "WebKitDebug" + name (WebKit WebPreferencesCocoa.mm platformInitializeStore; UnifiedWebPreferences.yaml
+    # AcceleratedDrawingEnabled: status internal, defaultsOverridable true). Off = Type::Bitmap backing stores (PlatformCALayerRemote.mm:272), drawn
+    # unaccelerated in BGRA8. The global domain reaches every WebKit client's standard defaults. [guess: that this draws on this port]
+    if os.environ.get(WEBKIT_ENV) != '1':
+        print(f'webkit prefs: not written ({WEBKIT_ENV} unset), default root unchanged')
+        return
+    merge_pref(fs, '.GlobalPreferences', WEBKIT_PREFS)
+
+
 BLUETOOL_ENV = 'PIXOS_BLUETOOL_BIN'            # path of a signed arm64 pixos-bluetool; unset = default root unchanged
 BLUETOOL_PATH = 'usr/local/libexec/pixos-bluetool'
 BLUETOOL_LABEL = 'com.apple.BlueTool'
@@ -1119,7 +1155,8 @@ def tweak_pixos_jobs(fs):
 def apply(fs):
     for step in (tweak_launchd, tweak_wifid_probe, tweak_ping, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
                  tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name,
-                 tweak_migration, tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_pixos_jobs, tweak_preferences):
+                 tweak_migration, tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_pixos_jobs, tweak_preferences, tweak_sweetgl,
+                 tweak_webkit):
         step(fs)
 
 
