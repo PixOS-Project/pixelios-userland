@@ -874,6 +874,16 @@ void *darwin_drm_bo_map(int fd, size_t size, int prot, int flags, uint64_t offse
 
 int darwin_drm_bo_unmap(void *addr, size_t size)
 {
+	/*
+	 * cheetah 2026-11-28 (stutter profile, kernel repo xnu patch 0446 header): Mesa unmaps a BO before it goes back into its BO cache and maps
+	 * it again on reuse; every round trip was an IOConnectUnmapMemory64 + IOConnectMapMemory64 and then page faults on first touch (~14% of
+	 * backboardd's kernel samples in vm_fault, plus is_io_connect_unmap_memory_from_task). The mapping is kept until the BO is closed (the GEM
+	 * close above unmaps it), as the gs101 path's bocut does; bo_map_locked hands the same address out again. SWEETGL_KEEPMAP=0 = old behaviour.
+	 */
+	static int keep = -1;
+	if (keep < 0) { const char *e = getenv("SWEETGL_KEEPMAP"); keep = !(e && e[0] == '0'); }
+	if (keep)
+		return 0;
 	(void)size;
 	pthread_mutex_lock(&lk);
 	for (uint32_t h = 1; h <= MAX_BO; h++)
