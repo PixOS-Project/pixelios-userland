@@ -757,9 +757,12 @@ static void sweet_caller_chain(const char *tag, int a, int b)
 }
 static void rect_draw_chain(int prog, int tex1) { sweet_caller_chain("U1W rect draw program/unit1-tex", prog, tex1); }
 static void rect_pre_draw_inner(void *rctx);
+extern void sweet_mesa_note_draw(void) __attribute__((weak));   /* eagl_mesa.c: which surface the draw renders into (display surface detection) */
 static void rect_pre_draw(void *rctx)
 {
 	unsigned long long t0 = sweet_stall_now();
+	if (sweet_mesa_note_draw)
+		sweet_mesa_note_draw();
 	rect_pre_draw_inner(rctx);
 	sweet_stall_add(STL_PRE, t0);
 }

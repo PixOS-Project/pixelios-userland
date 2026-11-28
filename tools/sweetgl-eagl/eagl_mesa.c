@@ -335,7 +335,20 @@ static struct cent {
    uint64_t va;
    unsigned long stamp;
    uint32_t fmt;   /* IOSurface pixel format (LOWCLK real-flush: 'b3a8' = a display surface) */
+   uint32_t rt;    /* this process drew into it (sweet_mesa_note_draw): with an sRGB display CA's display surfaces are plain 'BGRA' */
 } cache[CACHE_N];
+/*
+ * Display surfaces (cheetah 2026-11-28): with the D22AP /product artwork-display-gamut 'P3' CA's display surfaces are 'b3a8'; with 'sRGB'
+ * (mkadt PIXOS_ADT_GAMUT, the Safari fix: WebKit then draws BGRA tiles) they are 'BGRA' at the logical screen size, and SpringBoard and Safari
+ * create BGRA surfaces of that size too (run g1, cycle-20261128T153702Z.log: backboardd ids 2/4, SpringBoard 51, MobileSafari 781).
+ * A BGRA one counts only once backboardd has drawn into it; the others are only sampled here.
+ */
+static int is_display_ent(const struct cent *e)
+{
+   if (e->fmt == FOURCC_B3A8)
+      return 1;
+   return e->fmt == FOURCC_BGRA && e->rt && ((e->w == 1125 && e->h == 2436) || (e->w == 2436 && e->h == 1125));
+}
 static unsigned long tick;
 static uint32_t pt_pending;   /* panel twins: the display surface ('b3a8') CA attached last; scaled at the next glFlush (run e4b: CA unbinds before glFlush) */
 
@@ -734,6 +747,10 @@ static int be_attach_surface_inner(void *user, void *bctx, uint32_t tex, const s
    }
    if (!r && surf->format == FOURCC_B3A8)
       pt_pending = surf->id;
+   else if (!r && surf->format == FOURCC_BGRA)
+      for (int i = 0; i < CACHE_N; i++)
+         if (cache[i].res && cache[i].id == surf->id && is_display_ent(&cache[i]))
+            pt_pending = surf->id;
    /*
     * CSF (cheetah, run f7 20261127): Control Center glyphs that CA draws with the CPU into small surfaces and attaches (format 0 / BGRA icons) came out
     * striped: the GPU read DRAM while part of the CPU's writes were still in its cache. Clean them here as texImageIOSurface does; CA's own render
@@ -1078,8 +1095,35 @@ int sweet_mesa_draw_is_display(void)
       return 0;
    for (int i = 0; i < CACHE_N; i++)
       if (cache[i].res == att->Texture->pt)
-         return cache[i].fmt == FOURCC_B3A8;
+         return is_display_ent(&cache[i]);
    return 0;
+}
+
+/* called before every draw (gli_table.c rect_pre_draw): mark the cache entry that colour attachment 0 of the draw framebuffer renders into; scans
+ * only when the framebuffer or its attachment changed since the last call */
+void sweet_mesa_note_draw(void);
+void sweet_mesa_note_draw(void)
+{
+   static const void *last_fb, *last_pt;
+   GET_CURRENT_CONTEXT(ctx);
+   if (!ctx || !ctx->DrawBuffer)
+      return;
+   const struct gl_renderbuffer_attachment *att = &ctx->DrawBuffer->Attachment[BUFFER_COLOR0];
+   const void *pt = (att->Type == 0x1702 /* GL_TEXTURE */ && att->Texture) ? (const void *)att->Texture->pt : NULL;
+   if (ctx->DrawBuffer == last_fb && pt == last_pt)
+      return;
+   last_fb = ctx->DrawBuffer; last_pt = pt;
+   if (!pt)
+      return;
+   for (int i = 0; i < CACHE_N; i++)
+      if (cache[i].res && (const void *)cache[i].res == pt && !cache[i].rt) {
+         cache[i].rt = 1;
+         static unsigned logged;
+         if (cache[i].fmt == FOURCC_BGRA && cache[i].w * cache[i].h == 1125u * 2436u && logged < 8) {
+            logged++;
+            fprintf(stderr, "sweetgl: display candidate surface %u %ux%u BGRA is a render target here (panel twin source)\n", cache[i].id, cache[i].w, cache[i].h);
+         }
+      }
 }
 
 /*
@@ -1265,11 +1309,11 @@ int sweet_mesa_panel_twin(void)
    struct cent *e = NULL;
    if (att->Type == 0x1702 /* GL_TEXTURE */ && att->Texture && att->Texture->pt)
       for (int i = 0; i < CACHE_N; i++)
-         if (cache[i].res && cache[i].res == att->Texture->pt && cache[i].fmt == FOURCC_B3A8)
+         if (cache[i].res && cache[i].res == att->Texture->pt && is_display_ent(&cache[i]))
             e = &cache[i];
    if (!e && pt_pending)
       for (int i = 0; i < CACHE_N; i++)
-         if (cache[i].res && cache[i].id == pt_pending && cache[i].fmt == FOURCC_B3A8)
+         if (cache[i].res && cache[i].id == pt_pending && is_display_ent(&cache[i]))
             e = &cache[i];
    if (!e) {
       if (pt_state == 1)
