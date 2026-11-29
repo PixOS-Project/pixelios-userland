@@ -25,7 +25,7 @@
  *                               GAP: a CPU sync_wait() on such a sync file returns at once (poll on a pipe at EOF); Mesa's bo_wait of a
  *                               shared BO therefore does not wait. glFinish waits on the context fence instead, which is what the test uses.
  *   sync files               -> userland emulation (below)
- * Build: tools/mesa-csf/build-test.sh. Not reviewed; userland only.
+ * Build: tools/mesa-csf/build-test.sh. Userland only; publication review 2026-11-29 (kernel repo docs/reviews/cheetah-pub-userland-r1.md).
  */
 #include <dlfcn.h>
 #include <errno.h>

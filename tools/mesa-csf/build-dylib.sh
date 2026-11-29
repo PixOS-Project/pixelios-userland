@@ -4,7 +4,7 @@
 # linked the gs101/JM variant on a macOS runner): Mesa-facing files are compiled exactly like build-test.sh, the ObjC files and the link use
 # theos' iPhoneOS 16.5 SDK (it has OpenGLES/IOSurface/Foundation .tbd files; the macOS SDK has no OpenGLES).
 # gs101 pieces are replaced by eagl_csf_compat.c (sweet_drm_mali_* and sweet_gl_kernel_import); sweetgl-mali/sweet_drm_mali.c is NOT linked.
-# Output: tools/mesa-csf/libsweetgl.dylib. Stage e1 (2026-11-27). Not reviewed; userland only.
+# Output: tools/mesa-csf/libsweetgl.dylib. Stage e1 (2026-11-27). Userland only; publication review 2026-11-29 (kernel repo docs/reviews/cheetah-pub-userland-r1.md).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 A=${PIXELIOS_ARTIFACTS:-$HOME/pixelios-artifacts}; M=$A/mesa; B=$M/build-ios; S=$M/src-ios
