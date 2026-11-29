@@ -1,7 +1,7 @@
 # PixOS: iOS userland
 
 The recipe that builds the **iOS 16.7 root filesystem** for the PixOS port (Apple XNU and iOS on a Google Pixel 6a,
-Tensor G1). The root is flashed to the phone's `userdata` partition and mounted by the patched kernel.
+Tensor G1, and experimentally on a Pixel 7 Pro, Tensor G2). The root is flashed to the phone's `userdata` partition and mounted by the patched kernel.
 
 > **AI-driven development.** This project is written mostly by AI coding agents under the direction of a human maintainer, who owns the phone
 > and decides what is flashed or published. Read the code before you trust it. Details: [docs/AI_DEVELOPMENT.md](docs/AI_DEVELOPMENT.md).
@@ -21,6 +21,13 @@ built here. Release note: [2026-11-15](https://github.com/PixOS-Project/pixelios
 [pixelios-kernel README](https://github.com/PixOS-Project/pixelios-kernel).
 Disclaimer: AI was used heavily to make this run on Pixel 6a; it is based on ios-sweet.
 
+Status 2026-11-29, **Pixel 7 Pro (`cheetah`), experimental, one phone** (*observed on hardware* in the human tester's runs): the standard
+cheetah root (`tools/build-cheetah-standard-root.sh`, `PIXOS_BOARD=cheetah`) boots with the kernel repository's cheetah image to the lock
+and home screen; the UI is composited on the Mali-G710 by Mesa through `tools/mesa-csf/` (`libsweetgl.dylib`, built locally, never
+committed) and `tools/sweetgl-eagl/`; Safari loads pages; Wi-Fi and Bluetooth work as described in the kernel repository's
+[cheetah PORT-STATUS](https://github.com/PixOS-Project/pixelios-kernel/blob/main/device/google/cheetah/docs/PORT-STATUS.md). Swipes stutter
+(about 35 fps with the standard root); no audio.
+
 - `tools/build-ios-root.sh`, `tools/build-ios-root-rootless.sh`: build the root (the rootless variant needs no sudo,
   see `docs/ROOTLESS_BUILD.md`)
 - `tools/mkiosroot.sh`, `tools/mkinit.py`, `tools/sweet-init.S`, `tools/patch-launchd-plist.py`:
@@ -28,6 +35,8 @@ Disclaimer: AI was used heavily to make this run on Pixel 6a; it is based on ios
 - `tools/sweet-root-tweaks.py`: root tweaks (our own, clean-room, written from the spec
   `docs/cleanroom/sweet-root-tweaks-spec.md` in the super repo)
 - `tools/ios-root-plan.py`, `tools/check-ios-root.py`: plan and verify a root before flashing
+- `tools/build-cheetah-standard-root.sh`: the standard Pixel 7 Pro root (job list, Bluetooth, libsweetgl, device name)
+- `tools/mesa-csf/`, `tools/sweetgl-eagl/`: Mesa Panfrost for the Mali-G710 (CSF) on iOS and the EAGL shim backboardd loads (Pixel 7 Pro)
 
 Four files in `tools/` (`mkiosroot.sh`, `mkinit.py`, `sweet-init.S`, `patch-launchd-plist.py`) derive from
 [ios-sweet](https://github.com/dipa-studio/ios-sweet) (MIT, Copyright (c) 2026 dipa-studio), taken at commit `11da58b` with our
