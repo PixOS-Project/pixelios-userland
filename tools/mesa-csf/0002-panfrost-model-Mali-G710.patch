@@ -1,0 +1,28 @@
+From 227e6385ca2608df65b0d11e1cbcced964e5d76c Mon Sep 17 00:00:00 2001
+From: pixos <pixos@localhost>
+Date: Sat, 21 Nov 2026 18:55:01 +0100
+Subject: [PATCH] panfrost/model: Mali-G710 PAN_PROD_ID(10, 8, 2) (Pixel 7 Pro,
+ GPU_ID 0xA8620004 observed; TB sizes/rates copied from G610 [guess])
+
+---
+ src/panfrost/model/pan_model.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/model/pan_model.c b/src/panfrost/model/pan_model.c
+index d9bdd28..3a6086a 100644
+--- a/src/panfrost/model/pan_model.c
++++ b/src/panfrost/model/pan_model.c
+@@ -92,6 +92,10 @@ const struct pan_model pan_model_list[] = {
+                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
+    VALHALL_MODEL(PAN_PROD_ID(9, 2, 4), 0, "G68",    "G78", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
+                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
++   /* PixOS: Mali-G710 MP7 of the Pixel 7 Pro (gs201), GPU_ID 0xA8620004 observed = arch 10.8, product 2. Same arch as the G610
++    * (and the G610 row's counter set is already "G710"); tile-buffer sizes and rates copied from the G610 row [guess, not measured]. */
++   VALHALL_MODEL(PAN_PROD_ID(10, 8, 2), 0, "G710",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
++                                              MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
+    VALHALL_MODEL(PAN_PROD_ID(10, 8, 7), 0, "G610",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
+                                               MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
+    /* var/cvt/sfu rates might not be correct (we haven't found any detailed documentation) */
+-- 
+2.53.0
+
