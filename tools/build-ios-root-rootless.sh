@@ -23,6 +23,8 @@ cd "$(dirname "$0")/.."
 PATH=$PATH:/usr/sbin:/sbin
 self=$(realpath "$0")
 vm=tools/rootless/vm.sh
+# shellcheck source=tools/rootless/fsck-settle.sh
+. tools/rootless/fsck-settle.sh
 PREBOOT=private/preboot/Cryptexes
 
 # Every tool this needs, with what to do about it. apfs-fuse: $APFS_FUSE, PATH, <artifacts>/apfs-src/build/apfs-fuse.
@@ -55,9 +57,8 @@ finish() {
 	# one vCPU per stream (+1): the guest kernel's hfsplus work is the cost, and it scales with parallel tars
 	"$vm" run build -f "ops.sh=$d/ops.sh" -m "$ram" -s $((${#p[@]})) "$vol" "${p[@]}" "ro:$d/overlay.tar"
 	echo "   guest: $((SECONDS - t0)) s"; t0=$SECONDS
-	# Linux hfsplus decomposes some non-ASCII names differently from Apple's tables: let fsck_hfs rewrite them (as mkiosroot.sh)
-	fsck.hfsplus -f -y "$vol" | grep -v 'Illegal name' | tail -3 || true
-	fsck.hfsplus -f -n "$vol" >/dev/null || { echo "error: $vol is not clean after the build: do NOT flash it" >&2; return 1; }
+	# repair passes until one rewrites nothing, then the read-only check (tools/rootless/fsck-settle.sh)
+	fsck_settle "$vol" || return 1
 	echo "   fsck: $((SECONDS - t0)) s"; t0=$SECONDS
 	python3 -I tools/check-ios-root.py "$vol" ${maxmib:+--max-mib "$maxmib"} || { echo "error: $vol failed tools/check-ios-root.py: do NOT flash it" >&2; return 1; }
 }
