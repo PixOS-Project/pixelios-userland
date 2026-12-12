@@ -1,7 +1,8 @@
 # PixOS: iOS userland
 
 The recipe that builds the **iOS 16.7 root filesystem** for the PixOS port (Apple XNU and iOS on a Google Pixel 6a,
-Tensor G1). The root is flashed to the phone's `userdata` partition and mounted by the patched kernel.
+Tensor G1, and experimentally on a Pixel 7 Pro, Tensor G2). The root is flashed to the phone's `userdata` partition and mounted by the
+patched kernel.
 
 > **AI-driven development.** This project is written mostly by AI coding agents under the direction of a human maintainer, who owns the phone
 > and decides what is flashed or published. Read the code before you trust it. Details: [docs/AI_DEVELOPMENT.md](docs/AI_DEVELOPMENT.md).
@@ -28,6 +29,8 @@ Disclaimer: AI was used heavily to make this run on Pixel 6a; it is based on ios
 - `tools/sweet-root-tweaks.py`: root tweaks (our own, clean-room, written from the spec
   `docs/cleanroom/sweet-root-tweaks-spec.md` in the super repo)
 - `tools/ios-root-plan.py`, `tools/check-ios-root.py`: plan and verify a root before flashing
+- `tools/build-cheetah-standard-root.sh`: the Pixel 7 Pro (`cheetah`) root, `PIXOS_BOARD=cheetah` (experimental, one phone; the
+  libsweetgl GPU renderer it installs is built outside git and never committed)
 
 Four files in `tools/` (`mkiosroot.sh`, `mkinit.py`, `sweet-init.S`, `patch-launchd-plist.py`) derive from
 [ios-sweet](https://github.com/dipa-studio/ios-sweet) (MIT, Copyright (c) 2026 dipa-studio), taken at commit `11da58b` with our
