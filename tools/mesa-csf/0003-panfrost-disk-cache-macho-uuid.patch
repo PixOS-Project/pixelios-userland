@@ -1,0 +1,59 @@
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+index da71cdf..9ff7aed 100644
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -12,6 +12,11 @@
+ #include "compiler/nir/nir.h"
+ #include "util/blob.h"
+ #include "util/build_id.h"
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include "util/log.h"
++#endif
+ #include "util/disk_cache.h"
+ #include "util/mesa-blake3.h"
+ 
+@@ -148,6 +153,32 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ #ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
++   char timestamp[BLAKE3_HEX_LEN];
++#ifdef __APPLE__
++   /* Mach-O has no ELF build-id note (the assert below aborted backboardd, run csf9): the image's LC_UUID, which the linker derives from
++    * the image contents, identifies this build the same way. No UUID: no disk cache. */
++   {
++      Dl_info info;
++      const uint8_t *uuid = NULL;
++      if (dladdr((const void *)panfrost_disk_cache_init, &info) && info.dli_fbase) {
++         const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
++         const struct load_command *lc = (const struct load_command *)(mh + 1);
++         for (uint32_t i = 0; mh->magic == MH_MAGIC_64 && i < mh->ncmds; i++) {
++            if (lc->cmd == LC_UUID) {
++               uuid = ((const struct uuid_command *)lc)->uuid;
++               break;
++            }
++            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
++         }
++      }
++      if (!uuid) {
++         mesa_loge("panfrost: no LC_UUID in the image, on-disk shader cache off");
++         return;
++      }
++      for (unsigned i = 0; i < 16; i++)
++         snprintf(timestamp + 2 * i, 3, "%02x", uuid[i]);
++   }
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(panfrost_disk_cache_init);
+    assert(note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+@@ -155,8 +186,8 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+ 
+-   char timestamp[BLAKE3_HEX_LEN];
+    _mesa_sha1_format(timestamp, id_sha1);
++#endif
+ 
+    /* Consider any flags affecting the compile when caching */
+    uint64_t driver_flags = screen->dev.debug;

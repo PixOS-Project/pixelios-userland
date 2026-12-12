@@ -9,7 +9,7 @@
 Both modes run the same tweaks (apply) over a small file-system object: Live edits a directory, Plan records
 what Live would do. Paths given to the object are relative to the root.
 """
-import fnmatch, io, ipaddress, os, plistlib, shutil, subprocess, sys, tarfile, tempfile
+import fnmatch, hashlib, io, ipaddress, os, plistlib, shutil, struct, subprocess, sys, tarfile, tempfile
 
 BUILD = '20H392'
 VERSION = '16.7.16'
@@ -65,6 +65,11 @@ class Live(FS):
 
     def __init__(self, root):
         self.root = root
+        self.src = root	# tweaks that read the unmodified tree (tweak_activation_ark) see the edited tree itself in Live mode
+
+    def sh(self, *parts):
+        """Run the shell snippet Plan.sh would record, with R = this root (the snippets quote "$R")."""
+        subprocess.run(['sh', '-ec', ' '.join(parts)], env=dict(os.environ, R=self.root), check=True)
 
     def _p(self, path):
         return os.path.join(self.root, path) if path else self.root
@@ -349,7 +354,26 @@ def edit_plist(fs, path, fn, fmt=plistlib.FMT_BINARY):
 
 
 DROPPED_JOBS = {'com.apple.CommCenter', 'com.apple.fairplayd.H2', 'com.apple.voicemail.vmd', 'com.apple.ReportCrash',
-                'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily'}
+                'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily',
+                # cheetah 2026-11-08: bluetoothd execs and dies immediately (no Bluetooth service behind it); launchd
+                # restarts it forever and the boot never leaves that loop
+                # (com.apple.bluetoothd: cheetah only, see CHEETAH_DROPPED_JOBS; main keeps it for the bluejay BT port)
+                # cheetah 2026-11-08: datamigrator crash-loops (CRASH: com.apple.datamigrator, reason code 0x7) and
+                # restarts the boot progress bar each time; a fresh root has nothing to migrate
+                'com.apple.datamigrator'}
+
+
+# cheetah (PIXOS_BOARD=cheetah): bluetoothd execs and dies at once (BT stays off on gs201, kernel patch 0420) and launchd restarts it forever;
+# main keeps it for the bluejay BT port (test_bluetooth_restore), so it is dropped for cheetah only.
+CHEETAH_DROPPED_JOBS = {'com.apple.bluetoothd'}
+
+
+def dropped_jobs():
+    # PIXOS_CHEETAH_BT=1 (2026-11-28): the gs201 BT port runs (kernel patches 0435/0437, boot-args sweetbt=1 sweetbtpatchram=1), and without
+    # bluetoothd mediaserverd floods launchd with lookups of com.apple.BTAudioHALPlugin.xpc (~1.2 cores idle load, kernel SESSION-2026-11-26.md):
+    # keep bluetoothd on cheetah then. Boot such a root only with sweetbt=1, else bluetoothd dies and relaunches (2026-11-08).
+    cheetah_bt = os.environ.get('PIXOS_CHEETAH_BT') == '1'
+    return DROPPED_JOBS | (CHEETAH_DROPPED_JOBS if os.environ.get('PIXOS_BOARD') == 'cheetah' and not cheetah_bt else set())
 
 
 def tweak_launchd(fs):
@@ -357,22 +381,48 @@ def tweak_launchd(fs):
     # relaunches forever (blocks locationd), vmd retries a missing service, the diagnostics daemons cost CPU; (bluetoothd was dropped here until the BT port: B-A5, relaunched
     # every ~10 s: 138x in gputest67, kernel docs/research/44) and cannot run without a BT stack (B-A5; re-add it with the BT port);
     # backboardd needs CA_BACKDROP_SCALE or blurs break on the CPU renderer.
-    counts = {'renamed': 0, 'removed': 0, 'backboardd': 0}
+    counts = {'renamed': 0, 'removed': 0, 'backboardd': 0, 'jetsam': 0}
 
     def fix(pl):
         jobs = pl['LaunchDaemons']
-        for key in [k for k, j in jobs.items() if j.get('Label') in DROPPED_JOBS]:
+        # exact labels, plus a prefix list for jobs whose plist label carries a suffix
+        # (datamigrator: the crash reporter names it com.apple.datamigrator, the job is not
+        # spelled that way, so an exact match removed nothing - measured 2026-11-08)
+        DROPPED_PREFIXES = ('com.apple.datamigrator',)
+        for key in [k for k, j in jobs.items()
+                    if j.get('Label') in dropped_jobs() or
+                    str(j.get('Label', '')).startswith(DROPPED_PREFIXES)]:
             del jobs[key]
             counts['removed'] += 1
         for job in jobs.values():
             if '_PanicOnCrash' in job:
                 job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
                 counts['renamed'] += 1
+            # cheetah 2026-11-08: driverkitd is killed by jetsam ("limit 6 MB footprint 7 MB",
+            # reason ns 1 code 0x7) and relaunches forever; the job's own Jetsam limit is too
+            # small for this port, so drop the limit keys rather than the daemon.
+            if 'driverkitd' in str(job.get('Label', '')):
+                for k in [k for k in job if 'Jetsam' in k or 'jetsam' in k]:
+                    del job[k]
+                    counts['jetsam'] = counts.get('jetsam', 0) + 1
             if job.get('Label') == 'com.apple.backboardd':
                 job.setdefault('EnvironmentVariables', {})['CA_BACKDROP_SCALE'] = '1'
                 counts['backboardd'] += 1
     edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
-    print('launchd.plist: %(renamed)d _PanicOnCrash renamed, %(removed)d jobs removed, %(backboardd)d backboardd patched' % counts)
+    print('launchd.plist: %(renamed)d _PanicOnCrash renamed, %(removed)d jobs removed, '
+          '%(backboardd)d backboardd patched, %(jetsam)d jetsam keys dropped' % counts)
+    # Jobs that are not in the monolithic plist live as individual files. datamigrator is
+    # one of them: it never showed up in the 10 removed above, and it crash-loops on cheetah
+    # (CRASH: com.apple.datamigrator, reason code 0x7). The glob is harmless if absent.
+    # Neither datamigrator nor driverkitd is in the monolithic plist (0 keys/jobs matched), so
+    # both live as individual files. driverkitd is additionally killed by its own jetsam limit
+    # ("limit 6 MB footprint 7 MB", reason ns 1 code 0x7); removing the job is the bring-up
+    # workaround, since nothing on this port uses DriverKit.
+    fs.sh('rm -f', '"$R"/System/Library/LaunchDaemons/com.apple.datamigrator*.plist',
+          '"$R"/System/Library/LaunchDaemons/*datamigrator*.plist',
+          '"$R"/System/Library/LaunchDaemons/*driverkitd*.plist',
+          '"$R"/System/Library/LaunchDaemons/com.apple.driverkit*')
+    print('launchd.plist: individual datamigrator/driverkitd plists removed (rm -f, glob)')
 
 
 WIFID_PROBE_ENV = 'PIXOS_WIFID_PROBE'          # path of a signed arm64 wifid-probe binary; unset = default root unchanged
@@ -646,6 +696,57 @@ def tweak_coreaudio_trace(fs):
     print('coreaudio trace: %s DEFAULT-OPTIONS Level=%r TTL=%r' % (CATRACE_LOGPROFILE, CATRACE_LEVEL, CATRACE_TTL))
 
 
+SWEETGL_ENV = 'PIXOS_SWEETGL_DYLIB'            # path of a signed arm64 libsweetgl.dylib (cheetah GPU renderer); unset = default root unchanged
+SWEETGL_PATH = 'usr/lib/libsweetgl.dylib'
+
+
+def tweak_sweetgl(fs):
+    # cheetah standard root (user 2026-11-28: today's working state becomes the default): backboardd loads /usr/lib/libsweetgl.dylib through the
+    # boot-arg sweetenv (DYLD_INSERT_LIBRARIES); until now a dev overlay carried it, and that overlay also replaced launchd.plist (it hid bluetoothd).
+    src = os.environ.get(SWEETGL_ENV)
+    if not src:
+        print(f'libsweetgl: not installed ({SWEETGL_ENV} unset), default root unchanged')
+        return
+    with open(src, 'rb') as f:
+        data = f.read()
+    if not macho_signed(data):
+        raise RuntimeError(f'libsweetgl: {src} has no LC_CODE_SIGNATURE (sign it with ldid -S)')
+    fs.makedirs(os.path.dirname(SWEETGL_PATH))
+    fs.write(SWEETGL_PATH, data, 0, 0, 0o755)
+    print(f'libsweetgl: installed /{SWEETGL_PATH} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})')
+
+    # the backboardd job carries the injection too, as tools/overlay-ios-root.sh does and tools/check-ios-root.py requires when the dylib is in the
+    # image; the kernel's sweetenv APPENDS its assignments at exec (xnu patch 0110), both name libsweetgl and CA_FORCE_TIMER=1
+    def fix(pl):
+        n = 0
+        for job in pl['LaunchDaemons'].values():
+            if job.get('Label') == 'com.apple.backboardd':
+                env = job.setdefault('EnvironmentVariables', {})
+                env['DYLD_INSERT_LIBRARIES'] = '/' + SWEETGL_PATH
+                env['CA_FORCE_TIMER'] = '1'
+                n += 1
+        if n != 1:
+            raise RuntimeError(f'libsweetgl: expected one com.apple.backboardd job in launchd.plist, found {n}')
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    print('libsweetgl: backboardd job DYLD_INSERT_LIBRARIES=/%s CA_FORCE_TIMER=1' % SWEETGL_PATH)
+
+
+WEBKIT_ENV = 'PIXOS_WEBKIT_NOACCEL'             # "1" = WebKit backing stores without accelerated drawing (cheetah Safari black page test)
+WEBKIT_PREFS = {'WebKitDebugAcceleratedDrawingEnabled': False}
+
+
+def tweak_webkit(fs):
+    # cheetah 2026-11-28 (kernel repo WIFI-BT-PLAN-2026-11-27.md, sf9): com.apple.WebKit.GPU write-unlocks its page tiles ('w30r'/'b3a8' IOSurfaces) but
+    # writes nothing into them, so Safari's page stays black. WebKit reads the defaults-overridable preference AcceleratedDrawingEnabled from the
+    # UI process' standard defaults under "WebKitDebug" + name (WebKit WebPreferencesCocoa.mm platformInitializeStore; UnifiedWebPreferences.yaml
+    # AcceleratedDrawingEnabled: status internal, defaultsOverridable true). Off = Type::Bitmap backing stores (PlatformCALayerRemote.mm:272), drawn
+    # unaccelerated in BGRA8. The global domain reaches every WebKit client's standard defaults. [guess: that this draws on this port]
+    if os.environ.get(WEBKIT_ENV) != '1':
+        print(f'webkit prefs: not written ({WEBKIT_ENV} unset), default root unchanged')
+        return
+    merge_pref(fs, '.GlobalPreferences', WEBKIT_PREFS)
+
+
 BLUETOOL_ENV = 'PIXOS_BLUETOOL_BIN'            # path of a signed arm64 pixos-bluetool; unset = default root unchanged
 BLUETOOL_PATH = 'usr/local/libexec/pixos-bluetool'
 BLUETOOL_LABEL = 'com.apple.BlueTool'
@@ -832,7 +933,8 @@ def tweak_device_name(fs):
     fs.makedirs(d)
     path = d + '/preferences.plist'
     pl = plistlib.loads(fs.read(path)) if fs.exists(path) else {}
-    name = 'Pixel 6a'
+    # PIXOS_DEVICE_NAME: the target phone's name (e.g. "Pixel 7 Pro" for cheetah); default keeps the bluejay builds unchanged
+    name = os.environ.get('PIXOS_DEVICE_NAME') or 'Pixel 6a'
     sysd = pl.setdefault('System', {}).setdefault('System', {})
     sysd['ComputerName'] = name
     sysd['ComputerNameEncoding'] = 0x8000000
@@ -869,9 +971,207 @@ def tweak_preferences(fs):
         print(name + ':', ', '.join(sorted(keys)))
 
 
+
+# ---- Bluejay parity (ios-bluejay, branch bluejay-port, 2026-11-11) ----
+# Bluejay reaches the real lock screen with the same IPSW (20H392) and *software* rendering.
+# Its bring-up notes say these preferences are what turned a plain root into an image that
+# reaches the home screen: without them DataMigration runs for an hour on every boot and the
+# Setup/purplebuddy UI keeps the system out of the lock screen.
+BUILD_VERSION = '20H392'
+
+
+def merge_pref(fs, name, values):
+    """Merge keys into /private/var/mobile/Library/Preferences/<name>.plist (mobile, 0600)."""
+    path = 'private/var/mobile/Library/Preferences/%s.plist' % name
+    try:
+        data = plistlib.loads(fs.read(path))
+        uid, gid, mode = fs.stat(path)
+    except FileNotFoundError:
+        data, uid, gid, mode = {}, 501, 501, 0o600
+    data.update(values)
+    fs.write(path, plistlib.dumps(data, fmt=plistlib.FMT_BINARY), uid, gid, mode)
+    print('pref %s: %s' % (name, ', '.join(sorted(values))))
+
+
+
+def tweak_activation_ark(fs):
+    """Seed mobileactivationd's data ark, the way ios-bluejay does: without it the device
+    waits for an activation state that never arrives (no network/baseband here) and the
+    boot progress UI can sit at one step forever."""
+    meta_glob = 'private/var/containers/Data/System'
+    found = None
+    try:
+        names = os.listdir(os.path.join(fs.src, meta_glob))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        meta = '%s/%s/.com.apple.mobile_container_manager.metadata.plist' % (meta_glob, name)
+        try:
+            data = plistlib.loads(fs.read(meta))
+        except (FileNotFoundError, plistlib.InvalidFileException):
+            continue
+        if data.get('MCMMetadataIdentifier') == 'com.apple.mobileactivationd':
+            found = 'private/var/containers/Data/System/%s' % name
+            break
+    if found is None:
+        print('activation: no mobileactivationd container, ark skipped')
+        return
+    ark = found + '/Library/internal/data_ark.plist'
+    fs.write(ark, plistlib.dumps({
+        '-ActivationState': 'Activated', '-BrickState': False,
+        '-BuildVersion': BUILD_VERSION, '-ProductVersion': '16.7.16',
+        '-DataMigrationCompleted': True, '-PreSydroDataMigrationCompleted': True,
+    }, fmt=plistlib.FMT_BINARY), 501, 501, 0o600)
+    print('activation: data ark seeded in %s' % found)
+
+def tweak_bluejay_parity(fs):
+    merge_pref(fs, 'com.apple.migration', {
+        'LastSystemVersion': BUILD_VERSION,
+        'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD_VERSION},
+    })
+    merge_pref(fs, 'com.apple.springboard', {
+        'BKNoWatchdogs': True,
+        'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
+        'MCForceShowCloudConfigurationUI': False,
+    })
+    merge_pref(fs, 'com.apple.purplebuddy', {
+        'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 11,
+        'daemonizeNeedsToRun': False,
+    })
+    merge_pref(fs, 'com.apple.purplebuddy.notbackedup', {
+        k: False for k in ('ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy',
+                           'ShouldRunKeychainSyncMiniBuddy', 'ShouldRunMesaMiniBuddy',
+                           'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
+                           'SilentICDPUpgrade')})
+    merge_pref(fs, 'com.apple.managedconfiguration.notbackedup', {
+        'LockdownActivationIndicatesCloudConfigurationAvailable': False})
+
+def tweak_probe(fs):
+    """Install sweetprobe.dylib, the renderer probe injected into backboardd by the kernel's
+    sweetenv boot arg (tools/sweetprobe/probe.c, built by tools/sweetprobe/build.sh)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.join(here, 'sweetprobe')
+    for d in ('usr/lib', 'usr/libexec', 'System/Library/LaunchDaemons'):	# a minimal tree may lack them (test_sweet_root_tweaks)
+        fs.makedirs(d)
+    for name, dest in (('sweetprobe.dylib', 'usr/lib/sweetprobe.dylib'),
+                       ('sweetprobe', 'usr/libexec/sweetprobe')):
+        path = os.path.join(base, name)
+        if not os.path.exists(path):
+            raise SystemExit('%s missing: run tools/sweetprobe/build.sh' % name)
+        with open(path, 'rb') as f:
+            data = f.read()
+        fs.write(dest, data, 0, 0, 0o755)
+        print('sweetprobe: /%s installed (%d bytes)' % (dest, len(data)))
+    # The standalone executable needs no dyld environment injection (platform binaries
+    # ignore DYLD_*), so a launchd job starts it at boot.
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetprobe.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetprobe</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetprobe</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetprobe: com.pixos.sweetprobe launchd job installed')
+
+    # sweetlog: mirrors SpringBoard's unified-log output to /dev/console. SpringBoard and the
+    # window server are platform binaries, so there is no injection - a launchd job it is.
+    logtool = os.path.join(here, 'sweetlog', 'sweetlog')
+    if not os.path.exists(logtool):
+        raise SystemExit('sweetlog missing: build tools/sweetlog/sweetlog.c')
+    with open(logtool, 'rb') as f:
+        data = f.read()
+    fs.write('usr/libexec/sweetlog', data, 0, 0, 0o755)
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetlog.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetlog</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetlog</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetlog: /usr/libexec/sweetlog + com.pixos.sweetlog installed')
+
+    # sweetcsftest: one-shot userland test of the gs201 Mali-G710 CSF user client (kernel patches 0425 + 0426); it exits with SKIP
+    # unless the kernel was booted with sweetcsf=3 or 4, so it is harmless on every other boot.
+    csftool = os.path.join(here, 'sweetcsftest', 'sweetcsftest')
+    if not os.path.exists(csftool):
+        raise SystemExit('sweetcsftest missing: run tools/sweetcsftest/build.sh')
+    with open(csftool, 'rb') as f:
+        data = f.read()
+    fs.write('usr/libexec/sweetcsftest', data, 0, 0, 0o755)
+    fs.write('System/Library/LaunchDaemons/com.pixos.sweetcsftest.plist', b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pixos.sweetcsftest</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/sweetcsftest</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+''', 0, 0, 0o644)
+    print('sweetcsftest: /usr/libexec/sweetcsftest + com.pixos.sweetcsftest installed')
+
+
+PIXOS_JOBS = (('com.pixos.sweetprobe', '/usr/libexec/sweetprobe'), ('com.pixos.sweetlog', '/usr/libexec/sweetlog'),
+              ('com.pixos.sweetcsftest', '/usr/libexec/sweetcsftest'))
+
+
+def macho_signed(data):
+    """True if a thin little-endian 64-bit Mach-O has an LC_CODE_SIGNATURE (0x1d) load command."""
+    if len(data) < 32 or struct.unpack_from('<I', data, 0)[0] != 0xFEEDFACF:
+        return False
+    ncmds, off = struct.unpack_from('<I', data, 16)[0], 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<2I', data, off)
+        if cmd == 0x1D:
+            return True
+        off += size
+    return False
+
+
+def tweak_pixos_jobs(fs):
+    """Register the PixOS jobs in the monolithic launchd.plist as well. With launchd_unsecure_cache=1 launchd starts what that
+    cache lists; the individual files tweak_probe writes to System/Library/LaunchDaemons were never started on cheetah (no
+    `exec sweetprobe` / `exec sweetlog` in any USB log up to 2026-11-21, kernel repo device/google/cheetah/docs/GPU-G710-2026-11-21.md).
+    The key is the job file's path, as for Apple's entries."""
+    for label, prog in PIXOS_JOBS:	# refuse an unsigned binary: launchd panics on a non-platform job (only SIGNED root-fs binaries are platform, xnu 0035)
+        if not macho_signed(fs.read(prog.lstrip('/'))):
+            raise SystemExit('%s: %s has no LC_CODE_SIGNATURE; launchd would panic on it (sign it with ldid -S)' % (label, prog))
+
+    def fix(pl):
+        for label, prog in PIXOS_JOBS:
+            pl['LaunchDaemons']['/System/Library/LaunchDaemons/%s.plist' % label] = {
+                'Label': label, 'ProgramArguments': [prog], 'RunAtLoad': True,
+                'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console'}
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    print('launchd.plist: %d PixOS jobs registered (%s)' % (len(PIXOS_JOBS), ', '.join(l for l, _ in PIXOS_JOBS)))
+
+
 def apply(fs):
     for step in (tweak_launchd, tweak_wifid_probe, tweak_ping, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
-                 tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_preferences):
+                 tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name,
+                 tweak_migration, tweak_activation_ark, tweak_bluejay_parity, tweak_probe, tweak_pixos_jobs, tweak_preferences, tweak_sweetgl,
+                 tweak_webkit):
         step(fs)
 
 

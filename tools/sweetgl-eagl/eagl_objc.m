@@ -192,6 +192,26 @@ static BOOL m_tex(id self, SEL _cmd, IOSurfaceRef s, NSUInteger target, NSUInteg
 	BOOL locked = IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0;   /* the copy path reads the CPU mapping during the call (cpu set after the lock, review F3) */
 	if (!locked) sf_fail("teximage", SGL_SF_LOCK, s, 0, sweet_gli_bound_texture_2d());
 	ss.cpu = locked ? IOSurfaceGetBaseAddress(s) : NULL;
+	{  /* bi-planar YCbCr ('420f' / '420v'): hand the backend the requested plane as its own R8 / RG8 image (copied from the CPU mapping) */
+		uint32_t fcc = IOSurfaceGetPixelFormat(s);
+		if ((fcc == 0x34323066u || fcc == 0x34323076u) && IOSurfaceGetPlaneCount(s) >= 2 && plane < 2) {
+			size_t pw = IOSurfaceGetWidthOfPlane(s, plane), ph = IOSurfaceGetHeightOfPlane(s, plane);
+			static unsigned yl;
+			if (!locked || w > pw || h > ph) {
+				if (locked) IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+				sf_fail("teximage", SGL_SF_CORE, s, -EINVAL, sweet_gli_bound_texture_2d());
+				sf_fallback("teximage", s, w, h);
+				return NO;
+			}
+			ss.cpu = IOSurfaceGetBaseAddressOfPlane(s, plane);
+			ss.bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(s, plane);
+			ss.w = w;
+			ss.h = h;
+			ss.format = plane ? SGL_FMT_PLANE_RG8 : SGL_FMT_PLANE_R8;
+			if (yl < 8) { yl++; fprintf(stderr, "sweetgl: ycbcr surface %u plane %u %ux%u of %zux%zu bpr %u -> %s copy\n", ss.id, plane, w, h, pw, ph, ss.bytes_per_row, plane ? "RG8" : "R8"); }
+			plane = 0;
+		}
+	}
 	r = sgl_tex_image_surface(c, &ss, (uint32_t)target, (uint32_t)ifmt, w, h, (uint32_t)fmt, (uint32_t)type, plane, invert);
 	if (locked) IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 	if (r) { sf_fail("teximage", SGL_SF_CORE, s, r, sweet_gli_bound_texture_2d()); sf_fallback("teximage", s, w, h); return NO; }

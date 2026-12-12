@@ -23,6 +23,12 @@ struct sweet_gl_surface {
 	const void *cpu;   /* IOSurfaceGetBaseAddress while the surface is locked (copy path for pitches panfrost cannot import); NULL if unknown */
 };
 
+/* One plane of a bi-planar YCbCr surface ('420f'/'420v'), resolved by the ObjC layer (texImageIOSurface plane 0/1): w/h/bytes_per_row/cpu
+ * describe that plane, `format` is one of these pseudo formats; the backend copies it (cheetah e1b 2026-11-27: the lock-screen poster is a
+ * '420f' surface, both planes were refused and the fallback's zero Y/CbCr showed as a green tint). */
+#define SGL_FMT_PLANE_R8   0x70523820u   /* 'pR8 ': luma plane, GL_R8 */
+#define SGL_FMT_PLANE_RG8  0x70524738u   /* 'pRG8': interleaved CbCr plane, GL_RG8 */
+
 /* Backend vtable. All callbacks optional-NULL = -ENOSYS from the matching sgl_ call, except create_context.
  * `user` is passed back verbatim. Return 0 / -errno unless stated. bctx is the backend's own context pointer. */
 struct sweet_gl_backend {

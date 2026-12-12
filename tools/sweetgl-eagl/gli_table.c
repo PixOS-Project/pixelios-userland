@@ -114,6 +114,17 @@ static void hook_pixelstorei(void *rctx, unsigned pname, int param)
 		if (trace_lvl >= 2 && dbg_n < GLI_DBG_MAX) { dbg_n++; fprintf(stderr, "sweetgl: PixelStorei pname 0x%x param %d\n", pname, param); }
 		if (pname == GL_UNPACK_ALIGNMENT && param > 4) param = 4;
 	}
+	/* cheetah 2026-11-27 (striped Control Center glyphs): a pname ES 3 does not know (e.g. Apple's GL_UNPACK_ROW_BYTES_APPLE 0x0A05 [guess]) is
+	 * dropped by Mesa with GL_INVALID_ENUM, and an upload that relied on it reads the wrong row stride; the first 24 such calls are logged always */
+	switch (pname) {
+	case 0x0CF2: case 0x0CF3: case 0x0CF4: case 0x0CF5: case 0x806D: case 0x806E:   /* UNPACK_ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / ALIGNMENT / SKIP_IMAGES / IMAGE_HEIGHT */
+	case 0x0D02: case 0x0D03: case 0x0D04: case 0x0D05:                             /* PACK_ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / ALIGNMENT */
+		break;
+	default: {
+		static unsigned unk;
+		if (unk < 24) { unk++; fprintf(stderr, "sweetgl: PixelStorei UNKNOWN pname 0x%x param %d (not an ES 3 pixel-store parameter)\n", pname, param); }
+	}
+	}
 	((void (*)(void *, unsigned, int))orig_ps)(rctx, pname, param);
 }
 
@@ -180,6 +191,79 @@ static void hook_compressedtexsubimage2d(void *rctx, unsigned target, int level,
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, int, const void *))orig_ctsi)(rctx, target, level, x, y, w, h, fmt, size, data);
 }
 
+/*
+ * Stall witness (env SWEETGL_STALL=1, cheetah 2026-11-27, log-only; needs SWEETGL_FLUSHT=1 for the frame boundary): CA calls glFlush once per
+ * frame, so the time between two flush exits is one frame. Within it the time spent in draws, program links, glTexImage2D, the IOSurface
+ * attach/texImage backend (eagl_mesa.c via sweet_stall_add) and glFlush itself is summed; a frame longer than 80 ms prints one line
+ * `SWEETGL: STALL gap_ms ... other_ms` (other = outside these GL calls: CA's own CPU work, waits for clients, the IOMFB swap).
+ */
+enum { STL_DRAW, STL_LINK, STL_TEXIMG, STL_SURF, STL_FLUSH, STL_PRE, STL_N };   /* STL_PRE (rect_pre_draw incl. live-copy check) is inside STL_DRAW */
+static int stl_on = -1;
+static unsigned long long stl_ns[STL_N], stl_last_exit;
+static unsigned stl_cnt[STL_N];
+static unsigned long long ft_now(void);
+static int stl_enabled(void)
+{
+	if (stl_on < 0) { const char *e = getenv("SWEETGL_STALL"); stl_on = e && e[0] == '1'; if (stl_on) fprintf(stderr, "SWEETGL: STALL witness on (late frames inside animations, PACE every 2 s)\n"); }
+	return stl_on;
+}
+unsigned long long sweet_stall_now(void);
+unsigned long long sweet_stall_now(void) { return stl_enabled() ? ft_now() : 0; }
+void sweet_stall_add(int k, unsigned long long t0);
+void sweet_stall_add(int k, unsigned long long t0)
+{
+	if (!stl_on || !t0 || k < 0 || k >= STL_N) return;
+	unsigned long long t1 = ft_now();
+	stl_ns[k] += t1 > t0 ? t1 - t0 : 0;
+	stl_cnt[k]++;
+}
+static unsigned long long stl_prev_gap;
+static unsigned stl_anim_lines;
+static void stl_frame(unsigned long long t1)
+{
+	if (stl_on != 1) return;
+	unsigned long long gap = stl_last_exit && t1 > stl_last_exit ? t1 - stl_last_exit : 0, sum = 0;
+	for (int k = 0; k < STL_N; k++) if (k != STL_PRE) sum += stl_ns[k];
+	/* in an animation: the frame before came on time (< 34 ms) and this one took > 40 ms (cheetah f17: the user feels stutters on
+	 * home-screen page switches and app launches; idle gaps, where CA turned its vsync off, are not stutters and are not printed here) */
+	if (gap > 40000000ull && stl_prev_gap && stl_prev_gap < 34000000ull && stl_anim_lines < 600) {
+		stl_anim_lines++;
+		fprintf(stderr, "SWEETGL: STALL-ANIM t_ms %llu gap_ms %llu prev_ms %llu flush_ms %llu draw_ms %llu (%u) link_ms %llu (%u) teximg_ms %llu (%u) surf_ms %llu (%u) other_ms %llu pre_ms %llu\n",
+		    t1 / 1000000, gap / 1000000, stl_prev_gap / 1000000, stl_ns[STL_FLUSH] / 1000000, stl_ns[STL_DRAW] / 1000000, stl_cnt[STL_DRAW],
+		    stl_ns[STL_LINK] / 1000000, stl_cnt[STL_LINK], stl_ns[STL_TEXIMG] / 1000000, stl_cnt[STL_TEXIMG], stl_ns[STL_SURF] / 1000000, stl_cnt[STL_SURF],
+		    gap > sum ? (gap - sum) / 1000000 : 0, stl_ns[STL_PRE] / 1000000);
+	}
+	/* every 2 s a summary of the animated frames: count, how many were late (> 20 ms), sum of lateness */
+	{
+		static unsigned long long win0, late_ms_sum, w_draw, w_pre, w_other, w_gl;
+		static unsigned frames, late, w_draws;
+		if (stl_prev_gap && stl_prev_gap < 34000000ull && gap) {
+			frames++;
+			if (gap > 20000000ull) { late++; late_ms_sum += gap / 1000000; }
+			/* per animated frame CPU split (f21): where a 25-35 ms frame goes, not only the stalls */
+			w_draw += stl_ns[STL_DRAW]; w_pre += stl_ns[STL_PRE]; w_draws += stl_cnt[STL_DRAW];
+			w_gl += sum; w_other += gap > sum ? gap - sum : 0;
+		}
+		if (!win0) win0 = t1;
+		if (t1 - win0 >= 2000000000ull) {
+			if (frames >= 10) fprintf(stderr, "SWEETGL: PACE t_ms %llu animated_frames %u late_gt20ms %u late_ms_sum %llu avg_us gl %llu draw %llu pre %llu other %llu draws_per_frame %u\n",
+			    t1 / 1000000, frames, late, late_ms_sum, w_gl / 1000 / frames, w_draw / 1000 / frames, w_pre / 1000 / frames, w_other / 1000 / frames, w_draws / frames);
+			win0 = t1; frames = late = w_draws = 0; late_ms_sum = w_draw = w_pre = w_other = w_gl = 0;
+		}
+	}
+	memset(stl_ns, 0, sizeof stl_ns);
+	memset(stl_cnt, 0, sizeof stl_cnt);
+	stl_prev_gap = gap;
+	stl_last_exit = t1;
+}
+
+/* live copy (eagl_mesa.c, env SWEETGL_LIVECOPY): weak, absent in builds without eagl_mesa */
+extern void sweet_mesa_livecopy_predraw(void) __attribute__((weak));
+extern void sweet_mesa_livecopy_forget_bound(void) __attribute__((weak));
+extern void sweet_mesa_livecopy_forget_names(int n, const unsigned *names) __attribute__((weak));
+
+static int sh_ctx_ok(void *rctx);
+
 static void hook_teximage2d(void *rctx, unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt, unsigned type, const void *px)
 {
 	if (trace && level == 0 && (w <= 0 || h <= 0)) sweet_gap("tex", "TexImage2D level 0 with a zero or negative size");   /* g100: an empty mask backing would leave unit 1 unusable */
@@ -191,7 +275,10 @@ static void hook_teximage2d(void *rctx, unsigned target, int level, int ifmt, in
 		    target, level, (unsigned)ifmt, w, h, fmt, type, px, al, rl);
 	}
 	if (trace && up_n < GLI_UP_MAX && sweet_gli_ensure_current && sweet_gli_ensure_current(rctx) == 0) up_log("TexImage2D", w, h, fmt, type, px);
+	if (level == 0 && sweet_mesa_livecopy_forget_bound && sh_ctx_ok(rctx)) sweet_mesa_livecopy_forget_bound();   /* CA re-specifies the texture: no longer a live copy */
+	unsigned long long stl_t0 = sweet_stall_now();
 	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))orig_ti)(rctx, target, level, ifmt, w, h, border, fmt, type, px);
+	sweet_stall_add(STL_TEXIMG, stl_t0);
 }
 
 static void hook_texsubimage2d(void *rctx, unsigned target, int level, int x, int y, int w, int h, unsigned fmt, unsigned type, const void *px)
@@ -453,6 +540,19 @@ static int tex_size(unsigned tex, unsigned *w, unsigned *h)
 static const void *rect_next;   /* the ShaderSource entry that was installed before the rect hook (original or the diagnostic hook) */
 static int rect;                /* env SWEETGL_RECT: on by default, =0 disables */
 
+static int u1w;   /* env SWEETGL_U1W=1: rect/unit-1 witnesses (diagnostic sessions only) */
+/* U1W shader dump (cheetah 2026-11-27, Control Center icons striped): the first 6 shaders the rect rewrite changed, original and rewritten text, in
+ * 180-byte pieces (the /dev/null log tee takes 256 bytes per write). Log only. */
+static void rect_dump(unsigned shader, const char *tag, const char *txt, size_t n)
+{
+	char piece[181];
+	for (size_t o = 0, k = 0; o < n && k < 40; o += 180, k++) {
+		size_t m = n - o < 180 ? n - o : 180;
+		for (size_t i = 0; i < m; i++) piece[i] = (txt[o + i] == '\n' || txt[o + i] == '\r') ? '|' : txt[o + i];
+		piece[m] = 0;
+		fprintf(stderr, "sweetgl: U1W src %u %s %zu: %s\n", shader, tag, k, piece);
+	}
+}
 static void hook_shadersource_rect(void *rctx, unsigned shader, int count, const char *const *str, const int *length)
 {
 	typedef void (*ss_fn)(void *, unsigned, int, const char *const *, const int *);
@@ -470,7 +570,9 @@ static void hook_shadersource_rect(void *rctx, unsigned shader, int count, const
 			}
 			nl = sweet_rect_rewrite(cat, o, &rew);
 			if (rew && (nl != o || memcmp(rew, cat, o) != 0)) {
+				static unsigned dumped;
 				const char *one[1];
+				if (u1w && dumped < 6) { dumped++; rect_dump(shader, "orig", cat, o); rect_dump(shader, "rew", rew, nl); }
 				int len1 = (int)nl;
 				one[0] = rew;
 				((ss_fn)rect_next)(rctx, shader, 1, one, &len1);
@@ -501,10 +603,18 @@ static pthread_mutex_t rprog_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned nrprogs;
 static const void *rect_next_lp, *orig_da, *orig_de;
 
-static int u1w;   /* env SWEETGL_U1W=1: rect/unit-1 witnesses (diagnostic sessions only) */
+/* u1w: declared above hook_shadersource_rect (the shader dump needs it) */
 static void hook_linkprogram_rect(void *rctx, unsigned program)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	((void (*)(void *, unsigned))rect_next_lp)(rctx, program);
+	sweet_stall_add(STL_LINK, stl_t0);
+	if (stl_t0) {   /* stall witness: cumulative link time of the process (disk shader cache check: a warm cache cuts it, cheetah 2026-11-27) */
+		static unsigned long long lsum;
+		static unsigned ln;
+		lsum += sweet_stall_now() - stl_t0;
+		if (++ln <= 10 || ln % 20 == 0) fprintf(stderr, "SWEETGL: LINKSUM links %u total_ms %llu avg_us %llu\n", ln, lsum / 1000000, lsum / 1000 / ln);
+	}
 	if (sh_ctx_ok(rctx)) {
 		int st = 0, i, n = 0;
 		struct rprog r;
@@ -646,13 +756,24 @@ static void sweet_caller_chain(const char *tag, int a, int b)
 #endif
 }
 static void rect_draw_chain(int prog, int tex1) { sweet_caller_chain("U1W rect draw program/unit1-tex", prog, tex1); }
+static void rect_pre_draw_inner(void *rctx);
+extern void sweet_mesa_note_draw(void) __attribute__((weak));   /* eagl_mesa.c: which surface the draw renders into (display surface detection) */
 static void rect_pre_draw(void *rctx)
+{
+	unsigned long long t0 = sweet_stall_now();
+	if (sweet_mesa_note_draw)
+		sweet_mesa_note_draw();
+	rect_pre_draw_inner(rctx);
+	sweet_stall_add(STL_PRE, t0);
+}
+static void rect_pre_draw_inner(void *rctx)
 {
 	int cur = 0, act = 0, i;
 	unsigned k;
 	struct rprog rp;
 	int found = 0;
 	memset(&rp, 0, sizeof rp);
+	if (sweet_mesa_livecopy_predraw && sh_ctx_ok(rctx)) sweet_mesa_livecopy_predraw();   /* before the rect scale: a re-upload keeps the size */
 	if (!nrprogs || !sh_ctx_ok(rctx)) return;
 	_mesa_GetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &cur);
 	pthread_mutex_lock(&rprog_mu);   /* copy the record of THIS context's program under the lock, GL calls outside it (review gli-gap-rect-default #5) */
@@ -687,8 +808,10 @@ static void rect_pre_draw(void *rctx)
 
 static void hook_drawarrays_rect(void *rctx, unsigned mode, int first, int count)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, int))orig_da)(rctx, mode, first, count);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 /* sprint GPU 2026-11-10: CA also draws through glDrawRangeElements (405) and the instanced entry points (762/763); without the pre-draw there the
@@ -697,18 +820,24 @@ static void hook_drawarrays_rect(void *rctx, unsigned mode, int first, int count
 static const void *orig_dre, *orig_dai, *orig_dei;
 static void hook_drawrangeelements_rect(void *rctx, unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void *indices)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, unsigned, unsigned, int, unsigned, const void *))orig_dre)(rctx, mode, start, end, count, type, indices);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 static void hook_drawarraysinstanced_rect(void *rctx, unsigned mode, int first, int count, int inst)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, int, int))orig_dai)(rctx, mode, first, count, inst);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 static void hook_drawelementsinstanced_rect(void *rctx, unsigned mode, int count, unsigned type, const void *indices, int inst)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, unsigned, const void *, int))orig_dei)(rctx, mode, count, type, indices, inst);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 
@@ -821,7 +950,7 @@ int sweet_nameq_selftest(void)
 	return 0;
 }
 static void hook_gentextures_nq(void *rctx, int n, unsigned *names) { nq_gen(&nq_tex, rctx, n, names); }
-static void hook_deletetextures_nq(void *rctx, int n, const unsigned *names) { nq_del(&nq_tex, rctx, n, names); }
+static void hook_deletetextures_nq(void *rctx, int n, const unsigned *names) { if (sweet_mesa_livecopy_forget_names && sh_ctx_ok(rctx)) sweet_mesa_livecopy_forget_names(n, names); nq_del(&nq_tex, rctx, n, names); }
 static void hook_genframebuffers_nq(void *rctx, int n, unsigned *names) { nq_gen(&nq_fbo, rctx, n, names); }
 static void hook_deleteframebuffers_nq(void *rctx, int n, const unsigned *names) { nq_del(&nq_fbo, rctx, n, names); }
 
@@ -915,9 +1044,11 @@ static void compute_selftest(void *rctx)
 
 static void hook_drawelements_rect(void *rctx, unsigned mode, int count, unsigned type, const void *indices)
 {
+	unsigned long long stl_t0 = sweet_stall_now();
 	compute_selftest(rctx);
 	rect_pre_draw(rctx);
 	((void (*)(void *, unsigned, int, unsigned, const void *))orig_de)(rctx, mode, count, type, indices);
+	sweet_stall_add(STL_DRAW, stl_t0);
 }
 
 /* G-11 step 2 (research 61): CoreAnimation binds its IOSurface-backed icon-mask texture as GL_TEXTURE_RECTANGLE_ARB (0x84F5), which Mesa's GLES2 context
@@ -957,6 +1088,57 @@ static void hook_bindtexture(void *rctx, unsigned target, unsigned tex)
 		}
 	}
 	((void (*)(void *, unsigned, unsigned))orig_bt)(rctx, rect_target(&rect_map_n[0], "BindTexture", target), tex);
+}
+/* Texture-image witness (env SWEETGL_U1W=1, cheetah 2026-11-27: the Control Center icon draws sample a rect mask on unit 1 where CA bound texture 0,
+ * and texture 0 never had an image (run 20261127T130123Z)): every TexImage2D / TexSubImage2D / CopyTexImage2D / CopyTexSubImage2D / TexStorage2D issued
+ * while unit 1 is active or while texture 0 is bound on the active unit (first 160 lines): target, sizes, the bound name, and the GL error right after
+ * (read and printed: the error is consumed, CA does not check it on these paths). Log only. */
+extern void _mesa_GetIntegerv(unsigned pname, int *v);
+static const void *ti_next[5];
+static unsigned ti_n;
+static int ti_watch(void *rctx, int *act, int *bound)
+{
+	if (!u1w || !sh_ctx_ok(rctx) || ti_n >= 160)
+		return 0;
+	_mesa_GetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, act);
+	_mesa_GetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, bound);
+	return *act == 0x84C1 || *bound == 0;
+}
+static void ti_log(const char *fn, unsigned target, int w, int h, int extra, int act, int bound)
+{
+	unsigned err = _mesa_GetError();
+	ti_n++;
+	fprintf(stderr, "sweetgl: U1W %s unit %d tgt 0x%x %dx%d arg 0x%x bound2d %d err 0x%x\n", fn, act - 0x84C0, target, w, h, (unsigned)extra, bound, err);
+}
+static void hook_teximage2d_u1w(void *rctx, unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt, unsigned type, const void *px)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))ti_next[0])(rctx, target, level, ifmt, w, h, border, fmt, type, px);
+	if (watch) ti_log("TexImage2D", target, w, h, (unsigned)ifmt, act, bound);
+}
+static void hook_texsubimage2d_u1w(void *rctx, unsigned target, int level, int xo, int yo, int w, int h, unsigned fmt, unsigned type, const void *px)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, unsigned, unsigned, const void *))ti_next[1])(rctx, target, level, xo, yo, w, h, fmt, type, px);
+	if (watch) ti_log("TexSubImage2D", target, w, h, fmt, act, bound);
+}
+static void hook_copyteximage2d_u1w(void *rctx, unsigned target, int level, unsigned ifmt, int x, int y, int w, int h, int border)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, unsigned, int, int, int, int, int))ti_next[2])(rctx, target, level, ifmt, x, y, w, h, border);
+	if (watch) ti_log("CopyTexImage2D", target, w, h, ifmt, act, bound);
+}
+static void hook_copytexsubimage2d_u1w(void *rctx, unsigned target, int level, int xo, int yo, int x, int y, int w, int h)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, int, int, int, int, int, int))ti_next[3])(rctx, target, level, xo, yo, x, y, w, h);
+	if (watch) ti_log("CopyTexSubImage2D", target, w, h, 0, act, bound);
+}
+static void hook_texstorage2d_u1w(void *rctx, unsigned target, int levels, unsigned ifmt, int w, int h)
+{
+	int act = 0, bound = 0, watch = ti_watch(rctx, &act, &bound);
+	((void (*)(void *, unsigned, int, unsigned, int, int))ti_next[4])(rctx, target, levels, ifmt, w, h);
+	if (watch) ti_log("TexStorage2D", target, w, h, ifmt, act, bound);
 }
 static void hook_deletetextures_u1w(void *rctx, int n, void *names)
 {
@@ -3404,6 +3586,7 @@ static void hook_flush_ft(void *rctx)
 	((void (*)(void *))ft_next_fl)(rctx);
 	t1 = ft_now();
 	ft_record(0, t0, t1);
+	if (stl_enabled()) { stl_ns[STL_FLUSH] += t1 - t0; stl_cnt[STL_FLUSH]++; stl_frame(t1); }
 	if (sweet_lagph_flush_exit) sweet_lagph_flush_exit();
 }
 static void hook_finish_ft(void *rctx)
@@ -3584,6 +3767,23 @@ int sweet_rf_init(const char *e)
 	pthread_mutex_unlock(&rf_mu);
 	return armed;
 }
+/* ---- panel twins (cheetah stage e3, env SWEETGL_PANELTWIN=1): before CA's glFlush of a display target, eagl_mesa GPU-scales that surface into
+ * its panel-size twin (kernel patch 0427 copies the twin 1:1 instead of scaling with the CPU). Weak: the gli host tests do not link eagl_mesa. */
+extern int sweet_mesa_panel_twin(void) __attribute__((weak));
+static const void *pt_next_fl;
+static unsigned long long pt_n;
+static void hook_flush_pt(void *rctx)
+{
+	if (sweet_mesa_panel_twin && (!sweet_gli_ensure_current || sweet_gli_ensure_current(rctx) == 0))
+		pt_n += (unsigned long long)sweet_mesa_panel_twin();
+	((void (*)(void *))pt_next_fl)(rctx);
+}
+static void pt_install(struct sweet_gli *t)
+{
+	pt_next_fl = t->disp[GLI_SLOT_FLUSH];
+	t->disp[GLI_SLOT_FLUSH] = (const void *)hook_flush_pt;
+}
+
 static void rf_install(struct sweet_gli *t)
 {
 	rf_next_fl = sweet_gli_defaults[GLI_SLOT_FLUSH];   /* the generated entry (_mesa_Finish wrapper), whatever table this is */
@@ -3705,6 +3905,13 @@ void sweet_gli_init(struct sweet_gli *t, void *rctx)
 		t->disp[GLI_SLOT_DRAWELEMENTS] = (const void *)hook_drawelements_rect;
 		orig_dre = t->disp[405]; orig_dai = t->disp[762]; orig_dei = t->disp[763];
 		if (u1w && t->disp[59]) { orig_dt = t->disp[59]; t->disp[59] = (const void *)hook_deletetextures_u1w; }
+		if (u1w) {   /* texture-image witness (cheetah 2026-11-27): slots of gli_slots.txt */
+			static const unsigned sl[5] = { 301 /* glTexImage2D */, 307 /* glTexSubImage2D */, 54 /* glCopyTexImage2D */, 56 /* glCopyTexSubImage2D */, 1031 /* glTexStorage2D */ };
+			static const void *const hk[5] = { (const void *)hook_teximage2d_u1w, (const void *)hook_texsubimage2d_u1w, (const void *)hook_copyteximage2d_u1w,
+			                                   (const void *)hook_copytexsubimage2d_u1w, (const void *)hook_texstorage2d_u1w };
+			for (int k = 0; k < 5; k++)
+				if (t->disp[sl[k]]) { ti_next[k] = t->disp[sl[k]]; t->disp[sl[k]] = hk[k]; }
+		}
 		if (u1w) {   /* the rect uniform witness costs a GL query + a lock per call: diagnostic sessions only (count2 fps drop, 2026-11-10) */
 			rw_next_u1i = t->disp[606]; rw_next_u1iv = t->disp[614]; rw_next_gul = t->disp[625];
 			if (rw_next_u1i) t->disp[606] = (const void *)hook_u1i_rw;
@@ -3754,6 +3961,7 @@ void sweet_gli_init(struct sweet_gli *t, void *rctx)
 	t->disp[GLI_SLOT_FRAMEBUFFERTEXTURE2D] = (const void *)hook_framebuffertexture2d_abgr;
 	if (census_on) census_install(t);   /* research 90 L1/L2: after rect/shader/fbo/trace so its ShaderSource hook sees the original text; before HIST so HIST still counts every slot */
 	if (sweet_rf_init(getenv("SWEETGL_REALFLUSH"))) rf_install(t);   /* LOWCLK real-flush: before FLUSHT, so FLUSHT times whichever flush runs */
+	{ const char *e = getenv("SWEETGL_PANELTWIN"); if (e && (e[0] == '1' || e[0] == '2') && !e[1]) pt_install(t); }   /* cheetah e3: after real-flush (the blit precedes the flush), before FLUSHT (timed with it) */
 	if (sweet_ft_init(getenv("SWEETGL_FLUSHT"))) ft_install(t);   /* P-G0c: before HIST so HIST still counts every slot */
 	if (hist_on) hist_install(t);   /* outermost: wraps every slot as finally installed */
 }
