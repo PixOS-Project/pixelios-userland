@@ -3,6 +3,7 @@
 #
 #   tools/build-ios-root-rootless.sh IPSW_DIR OUT.img        full build (IOS_ROOT_SIZE, default 16G, sets the volume size)
 #   tools/build-ios-root-rootless.sh --selftest              the whole pipeline on a tiny synthetic tree (~2 min, no IPSW)
+#   PIXOS_BOARD=cheetah                                      the phone the root is for (default bluejay): its tweaks and userdata limit
 #
 # Same input and result as tools/build-ios-root.sh (which needs sudo). The root-only parts run in a tiny aarch64
 # Linux guest under qemu-system-aarch64 (TCG, no KVM; tools/rootless/vm.sh, Debian arm64 kernel + busybox downloaded
@@ -59,7 +60,7 @@ finish() {
 	fsck.hfsplus -f -y "$vol" | grep -v 'Illegal name' | tail -3 || true
 	fsck.hfsplus -f -n "$vol" >/dev/null || { echo "error: $vol is not clean after the build: do NOT flash it" >&2; return 1; }
 	echo "   fsck: $((SECONDS - t0)) s"; t0=$SECONDS
-	python3 -I tools/check-ios-root.py "$vol" ${maxmib:+--max-mib "$maxmib"} || { echo "error: $vol failed tools/check-ios-root.py: do NOT flash it" >&2; return 1; }
+	python3 -I tools/check-ios-root.py "$vol" --board "${PIXOS_BOARD:-bluejay}" ${maxmib:+--max-mib "$maxmib"} || { echo "error: $vol failed tools/check-ios-root.py: do NOT flash it" >&2; return 1; }
 }
 
 if [[ ${1:-} == --selftest ]]; then

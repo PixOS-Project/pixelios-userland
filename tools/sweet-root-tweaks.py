@@ -9,7 +9,7 @@
 Both modes run the same tweaks (apply) over a small file-system object: Live edits a directory, Plan records
 what Live would do. Paths given to the object are relative to the root.
 """
-import fnmatch, io, ipaddress, os, plistlib, shutil, subprocess, sys, tarfile, tempfile
+import fnmatch, hashlib, io, ipaddress, os, plistlib, shutil, subprocess, sys, tarfile, tempfile
 
 BUILD = '20H392'
 VERSION = '16.7.16'
@@ -351,6 +351,30 @@ def edit_plist(fs, path, fn, fmt=plistlib.FMT_BINARY):
 DROPPED_JOBS = {'com.apple.CommCenter', 'com.apple.fairplayd.H2', 'com.apple.voicemail.vmd', 'com.apple.ReportCrash',
                 'com.apple.spindump', 'com.apple.tailspind', 'com.apple.aggregated', 'com.apple.aggregated.addaily'}
 
+# PIXOS_BOARD selects the phone the root is built for; unset = bluejay, and a bluejay root is the same as before boards existed.
+# The value is the device name in Settings > General > About (tweak_device_name).
+BOARDS = {'bluejay': 'Pixel 6a', 'cheetah': 'Pixel 7 Pro'}
+
+
+def board():
+    name = os.environ.get('PIXOS_BOARD') or 'bluejay'
+    if name not in BOARDS:
+        raise SystemExit(f'PIXOS_BOARD={name!r}: unknown board (known: {", ".join(sorted(BOARDS))})')
+    return name
+
+
+# cheetah (Pixel 7 Pro, gs201) only: bluetoothd execs and dies at once when the kernel runs without the gs201 BT port (boot-arg sweetbt=1),
+# and launchd relaunches it forever (cheetah boot 2026-11-08). PIXOS_CHEETAH_BT=1 keeps it: with the BT port running, mediaserverd needs it
+# (without it, mediaserverd floods launchd with lookups of com.apple.BTAudioHALPlugin.xpc, ~1.2 cores at idle, cheetah 2026-11-26).
+# bluejay keeps bluetoothd for its BT port (test_bluetooth_restore).
+CHEETAH_DROPPED_JOBS = {'com.apple.bluetoothd'}
+
+
+def dropped_jobs():
+    if board() != 'cheetah' or os.environ.get('PIXOS_CHEETAH_BT') == '1':
+        return DROPPED_JOBS
+    return DROPPED_JOBS | CHEETAH_DROPPED_JOBS
+
 
 def tweak_launchd(fs):
     # Panic-on-crash would reboot the phone on the first crashing daemon; baseband-less CommCenter loops, fairplayd
@@ -361,7 +385,7 @@ def tweak_launchd(fs):
 
     def fix(pl):
         jobs = pl['LaunchDaemons']
-        for key in [k for k, j in jobs.items() if j.get('Label') in DROPPED_JOBS]:
+        for key in [k for k, j in jobs.items() if j.get('Label') in dropped_jobs()]:
             del jobs[key]
             counts['removed'] += 1
         for job in jobs.values():
@@ -832,7 +856,7 @@ def tweak_device_name(fs):
     fs.makedirs(d)
     path = d + '/preferences.plist'
     pl = plistlib.loads(fs.read(path)) if fs.exists(path) else {}
-    name = 'Pixel 6a'
+    name = BOARDS[board()]
     sysd = pl.setdefault('System', {}).setdefault('System', {})
     sysd['ComputerName'] = name
     sysd['ComputerNameEncoding'] = 0x8000000
@@ -869,9 +893,63 @@ def tweak_preferences(fs):
         print(name + ':', ', '.join(sorted(keys)))
 
 
+CHEETAH_MIGRATION_PREF = ('com.apple.migration', {'LastSystemVersion': BUILD,
+                                                   'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
+
+
+def tweak_cheetah_migration(fs):
+    # cheetah only: tell DataMigration that this build's user data is current (the cheetah standard root of 2026-11-29 carries it; bluejay
+    # boots without it, so its root stays unchanged). Same owner and mode as tweak_preferences.
+    if board() != 'cheetah':
+        return
+    name, keys = CHEETAH_MIGRATION_PREF
+    path = f'private/var/mobile/Library/Preferences/{name}.plist'
+    pl = plistlib.loads(fs.read(path)) if fs.exists(path) else {}
+    pl.update(keys)
+    fs.write(path, plistlib.dumps(pl, fmt=plistlib.FMT_BINARY), MOBILE, MOBILE, 0o600)
+    print(name + ':', ', '.join(sorted(keys)))
+
+
+SWEETGL_ENV = 'PIXOS_SWEETGL_DYLIB'            # path of a signed arm64 libsweetgl.dylib (cheetah GPU renderer); unset = default root unchanged
+SWEETGL_PATH = 'usr/lib/libsweetgl.dylib'
+
+
+def tweak_sweetgl(fs):
+    # cheetah only: backboardd composites through Mesa on the Mali-G710 when /usr/lib/libsweetgl.dylib is injected into it (the kernel's
+    # boot-arg sweetenv does the same at exec). The dylib is built outside git (tools/mesa-csf/ in a later step); this only installs a
+    # signed one. tools/check-ios-root.py requires the backboardd job's DYLD_INSERT_LIBRARIES and CA_FORCE_TIMER=1 when the dylib is present.
+    src = os.environ.get(SWEETGL_ENV)
+    if not src:
+        print(f'libsweetgl: not installed ({SWEETGL_ENV} unset), default root unchanged')
+        return
+    if board() != 'cheetah':
+        raise SystemExit(f'libsweetgl: {SWEETGL_ENV} is for PIXOS_BOARD=cheetah (Mali-G710), not {board()}')
+    with open(src, 'rb') as f:
+        data = f.read()
+    try:
+        macho_signature(data)
+    except ValueError as e:
+        raise RuntimeError(f'libsweetgl: {src} refused: {e}') from None
+
+    def fix(pl):
+        bb = [j for j in pl['LaunchDaemons'].values() if j.get('Label') == 'com.apple.backboardd']
+        if len(bb) != 1:
+            raise RuntimeError(f'libsweetgl: expected one com.apple.backboardd job in launchd.plist, found {len(bb)}')
+        env = bb[0].setdefault('EnvironmentVariables', {})
+        env['DYLD_INSERT_LIBRARIES'] = '/' + SWEETGL_PATH
+        env['CA_FORCE_TIMER'] = '1'
+    edit_plist(fs, 'System/Library/xpc/launchd.plist', fix)
+    fs.makedirs(os.path.dirname(SWEETGL_PATH))
+    fs.write(SWEETGL_PATH, data, 0, 0, 0o755)
+    print(f'libsweetgl: installed /{SWEETGL_PATH} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]}); '
+          f'backboardd DYLD_INSERT_LIBRARIES=/{SWEETGL_PATH} CA_FORCE_TIMER=1')
+
+
 def apply(fs):
+    board()     # an unknown PIXOS_BOARD stops the build before the first edit
     for step in (tweak_launchd, tweak_wifid_probe, tweak_ping, tweak_containers, tweak_activation, tweak_feature_flags, tweak_audio,
-                 tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_preferences):
+                 tweak_stock_apps, tweak_btapp, tweak_btconfig, tweak_coreaudio_trace, tweak_bluetool, tweak_wallpapers, tweak_device_name, tweak_migration, tweak_preferences,
+                 tweak_cheetah_migration, tweak_sweetgl):
         step(fs)
 
 

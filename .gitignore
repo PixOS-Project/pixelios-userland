@@ -16,3 +16,6 @@ recovery/
 *.im4p
 .site/
 site/
+
+# signed libsweetgl.dylib for the cheetah root (tools/build-cheetah-standard-root.sh default path): built locally, never committed
+tools/mesa-csf/libsweetgl.dylib
